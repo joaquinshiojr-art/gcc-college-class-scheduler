@@ -1,19 +1,14 @@
+
 services:
   - type: web
     name: gcc-college-class-scheduler-api
     runtime: python
-    plan: starter
+    plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120 'flask_route:create_app()'
     healthCheckPath: /api/v1/health
-    disk:
-      name: gcc-scheduler-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
-      - key: SCHEDULER_DATA_DIR
-        value: /var/data
       - key: SCHEDULER_TIME_LIMIT
         value: 35.0
       - key: ALLOWED_ORIGINS
