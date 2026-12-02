@@ -4,11 +4,11 @@ import csv
 import io
 import json
 import os
+import re
 import secrets
 import threading
 import time
 import uuid
-import tempfile
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,14 +17,39 @@ from typing import Any
 from flask import Flask, jsonify, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from loader import ScheduleAPIError, load_and_scope_data, parse_time_to_minutes
+from loader import ScheduleAPIError, load_and_scope_records, parse_time_range
 from scheduler_engine import optimize_schedule
 
 WRITE_LOCK = threading.RLock()
 SESSIONS: dict[str, tuple[str, float]] = {}
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-KINDS = {"subjects": "subjects", "faculty": "faculty", "rooms": "rooms", "students": "students"}
-COLLECTIONS = {"subjectOfferings", "facultyAvailability", "fixedSchedules"}
+
+# Keep the filenames already present in this project. Each filename has one
+# canonical collection and there are no secondary/master JSON databases.
+FILES = {
+    "users": ("users.json", "users"),
+    "classSchedules": ("class_schedules.json", "classSchedules"),
+    "students": ("students.json", "students"),
+    "subjects": ("subjects.json", "subjects"),
+    "faculty": ("faculty_availability.json", "faculty"),
+    "rooms": ("rooms.json", "rooms"),
+    "fixedsched": ("fixed_schedules.json", "fixedsched"),
+    "generatedSchedules": ("generated_schedules.json", "generatedSchedules"),
+}
+DEFAULT_DATABASE = {
+    "users.json": {"users": []},
+    "class_schedules.json": {"classSchedules": []},
+    "students.json": {"students": []},
+    "subjects.json": {"subjects": []},
+    "faculty_availability.json": {"faculty": []},
+    "rooms.json": {"rooms": []},
+    "fixed_schedules.json": {"fixedsched": []},
+    "generated_schedules.json": {"generatedSchedules": []},
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _read(path: Path, default: Any) -> Any:
@@ -32,24 +57,260 @@ def _read(path: Path, default: Any) -> Any:
         return default
     try:
         with path.open("r", encoding="utf-8") as fh:
-            return json.load(fh)
+            value = json.load(fh)
+        if not isinstance(value, dict):
+            raise ValueError(f"{path.name} must contain a JSON object at its root.")
+        return value
     except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"Could not read {path.name}: {exc}")
+        raise ValueError(f"Could not read {path.name}: {exc}") from exc
 
 
 def _write(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with WRITE_LOCK:
-        with tmp.open("w", encoding="utf-8") as fh:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
         tmp.replace(path)
 
 
-def _slug(value: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_" else "_" for c in value)
+def _list(store: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    value = store.get(key, [])
+    return value if isinstance(value, list) else []
+
+
+def _student_display_name(record: dict[str, Any]) -> str:
+    """Return the legacy student's full name in the required surname-first form."""
+    direct = str(record.get("name") or record.get("fullName") or record.get("studentName") or "").strip()
+    if direct:
+        return direct
+    first = str(record.get("firstName") or "").strip()
+    middle = str(record.get("middleInitial") or record.get("middleName") or "").strip()
+    last = str(record.get("lastName") or "").strip()
+    given = " ".join(part for part in (first, middle) if part)
+    if last and given:
+        return f"{last}, {given}"
+    return direct
+
+
+def _to_engine_time(raw: Any) -> list[str]:
+    """Convert legacy time data to an array of engine time-range strings."""
+    if isinstance(raw, list):
+        values = [str(x).strip() for x in raw if str(x).strip()]
+        if len(values) == 2 and all("-" not in value for value in values):
+            return [f"{values[0]}-{values[1]}"]
+        return values
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def _migrate_existing_json(data_dir: Path) -> None:
+    """Normalize the previous version's duplicate roots in-place, without new files."""
+    # ClassScheduler metadata is stored with the exact lowercase ID property.
+    meta_path = data_dir / "class_schedules.json"
+    meta_store = _read(meta_path, {"classSchedules": []})
+    metadata = []
+    seen_meta: set[tuple[str, str]] = set()
+    for old in _list(meta_store, "classSchedules"):
+        sid = str(old.get("classscheduleid") or old.get("classScheduleId") or "").strip()
+        uid = str(old.get("userId") or (old.get("user") or {}).get("userId") or "").strip()
+        if not sid or not uid or (uid, sid) in seen_meta:
+            continue
+        seen_meta.add((uid, sid))
+        metadata.append({
+            "classscheduleid": sid,
+            "userId": uid,
+            "timestamp": str(old.get("timestamp") or old.get("createdAt") or old.get("updatedAt") or _now()),
+        })
+    _write(meta_path, {"classSchedules": metadata})
+
+    # Students: full name is the only student identifier in the agreed schema.
+    students_path = data_dir / "students.json"
+    students_store = _read(students_path, {"students": []})
+    students = []
+    seen_students: set[tuple[str, str, str]] = set()
+    global_students: dict[str, str] = {}
+    for old in _list(students_store, "students"):
+        name = _student_display_name(old)
+        student_id = str(old.get("studentId") or old.get("id") or "").strip()
+        if student_id and name:
+            global_students[student_id] = name
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        if not name or not uid or not sid or (uid, sid, name.casefold()) in seen_students:
+            continue
+        seen_students.add((uid, sid, name.casefold()))
+        students.append({"name": name, "userId": uid, "classScheduleId": sid})
+
+    # Subjects and old subjectOfferings are consolidated into one subjects array.
+    subjects_path = data_dir / "subjects.json"
+    subjects_store = _read(subjects_path, {"subjects": []})
+    faculty_store_for_names = _read(data_dir / "faculty_availability.json", {"faculty": []})
+    legacy_faculty_names = {
+        (str(row.get("userId") or "").strip(), str(row.get("classScheduleId") or "").strip(),
+         str(row.get("facultyId") or "").strip()): str(row.get("name") or "").strip()
+        for row in (_list(faculty_store_for_names, "faculty") or _list(faculty_store_for_names, "faculties"))
+    }
+    subjects: list[dict[str, Any]] = []
+    subject_index: dict[tuple[str, str, str], int] = {}
+    for old in _list(subjects_store, "subjects"):
+        code = str(old.get("subjectCode") or old.get("subjectId") or "").strip().upper()
+        name = str(old.get("subjectName") or "").strip()
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        if not code or not name or not uid or not sid:
+            continue
+        item = {
+            "subjectCode": code,
+            "subjectName": name,
+            "weeklyHours": old.get("weeklyHours", 0) or 0,
+            "preferredSessions": old.get("preferredSessions"),
+            "userId": uid,
+            "classScheduleId": sid,
+            "cohorts": list(old.get("cohorts") or []),
+            "faculty": dict(old.get("faculty") or {"facultyId": "", "name": ""}),
+        }
+        subject_index[(uid, sid, code)] = len(subjects)
+        subjects.append(item)
+    for offering in _list(subjects_store, "subjectOfferings"):
+        uid = str(offering.get("userId") or "").strip()
+        sid = str(offering.get("classScheduleId") or "").strip()
+        code = str(offering.get("subjectCode") or offering.get("subjectId") or "").strip().upper()
+        index = subject_index.get((uid, sid, code))
+        if index is None:
+            continue
+        subject = subjects[index]
+        subject["weeklyHours"] = offering.get("weeklyHours", subject.get("weeklyHours", 0)) or 0
+        subject["preferredSessions"] = offering.get("preferredSessions")
+        cohort_names = list(offering.get("cohorts") or [])
+        if not cohort_names:
+            for student_id in offering.get("studentIds") or []:
+                student_name = global_students.get(str(student_id))
+                if not student_name:
+                    continue
+                cohort_names.append(student_name)
+                scoped_key = (uid, sid, student_name.casefold())
+                if uid and sid and scoped_key not in seen_students:
+                    seen_students.add(scoped_key)
+                    students.append({"name": student_name, "userId": uid, "classScheduleId": sid})
+        subject["cohorts"] = list(dict.fromkeys(str(name).strip() for name in cohort_names if str(name).strip()))
+        faculty_id = str(offering.get("facultyId") or "")
+        subject["faculty"] = {
+            "facultyId": faculty_id,
+            "name": str(offering.get("facultyName") or legacy_faculty_names.get((uid, sid, faculty_id), "")),
+        }
+    _write(subjects_path, {"subjects": subjects})
+    _write(students_path, {"students": students})
+
+    # Faculty and old flat facultyAvailability entries become faculty[].availability.
+    faculty_path = data_dir / "faculty_availability.json"
+    faculty_store = _read(faculty_path, {"faculty": []})
+    faculty: list[dict[str, Any]] = []
+    faculty_index: dict[tuple[str, str, str], int] = {}
+    raw_faculty = _list(faculty_store, "faculty") or _list(faculty_store, "faculties")
+    for old in raw_faculty:
+        fid = str(old.get("facultyId") or "").strip()
+        name = str(old.get("name") or "").strip()
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        if not fid or not name or not uid or not sid:
+            continue
+        item = {"facultyId": fid, "name": name, "userId": uid, "classScheduleId": sid,
+                "availability": list(old.get("availability") or [])}
+        faculty_index[(uid, sid, fid)] = len(faculty)
+        faculty.append(item)
+    for old in _list(faculty_store, "facultyAvailability"):
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        fid = str(old.get("facultyId") or "").strip()
+        index = faculty_index.get((uid, sid, fid))
+        if index is None:
+            continue
+        if old.get("day"):
+            start, end = old.get("startTime"), old.get("endTime")
+            raw_time = [f"{start}-{end}"] if start and end else _to_engine_time(old.get("time"))
+            faculty[index]["availability"].append({
+                "day": old.get("day"), "time": raw_time,
+                "modality": old.get("modality") or "Onsite",
+            })
+    # Remove UI-only/legacy fields from the faculty records.
+    for item in faculty:
+        item["availability"] = [
+            {"day": av.get("day", ""), "time": _to_engine_time(av.get("time")), "modality": av.get("modality") or "Onsite"}
+            for av in item.get("availability", []) if isinstance(av, dict)
+        ]
+    _write(faculty_path, {"faculty": faculty})
+
+    # Rooms are already canonical in intent; normalize field names to engine schema.
+    rooms_path = data_dir / "rooms.json"
+    rooms_store = _read(rooms_path, {"rooms": []})
+    rooms = []
+    for old in _list(rooms_store, "rooms"):
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        room_id = str(old.get("roomId") or "").strip()
+        number = str(old.get("roomNumber") or old.get("roomName") or "").replace("Room ", "").strip()
+        if not uid or not sid or not room_id or not number:
+            continue
+        rooms.append({"roomId": room_id, "roomNumber": number,
+                      "capacity": int(old.get("capacity") or 0), "type": old.get("type") or old.get("roomType") or "Lecture Room",
+                      "userId": uid, "classScheduleId": sid})
+    _write(rooms_path, {"rooms": rooms})
+
+    # Fixed schedules use the single fixedsched root and engine's `time` field.
+    fixed_path = data_dir / "fixed_schedules.json"
+    fixed_store = _read(fixed_path, {"fixedsched": []})
+    fixed_records = []
+    raw_fixed = _list(fixed_store, "fixedsched") or _list(fixed_store, "fixedSchedules")
+    for old in raw_fixed:
+        uid = str(old.get("userId") or "").strip()
+        sid = str(old.get("classScheduleId") or "").strip()
+        name = str(old.get("subjectName") or old.get("name") or "").strip()
+        day = str(old.get("day") or "").strip()
+        raw_time = old.get("time")
+        if isinstance(raw_time, list) and len(raw_time) == 2:
+            raw_time = f"{raw_time[0]}-{raw_time[1]}"
+        if not raw_time and old.get("startTime") and old.get("endTime"):
+            raw_time = f"{old['startTime']}-{old['endTime']}"
+        if not uid or not sid or not name or not day or not raw_time:
+            continue
+        fixed_records.append({"subjectName": name, "day": day, "time": raw_time,
+                              "roomNumber": str(old.get("roomNumber") or ""),
+                              "classScheduleId": sid, "userId": uid})
+    _write(fixed_path, {"fixedsched": fixed_records})
+
+    # Generated timetables retain the engine's existing root collection.
+    generated_path = data_dir / "generated_schedules.json"
+    generated_store = _read(generated_path, {"generatedSchedules": []})
+    _write(generated_path, {"generatedSchedules": _list(generated_store, "generatedSchedules")})
+
+
+def _period_from_id(schedule_id: str) -> tuple[str, str]:
+    match = re.match(r"^(1S|2S|SUM)(\d{2})-(\d{2})(?:-\d+)?$", schedule_id)
+    if not match:
+        return "", ""
+    prefix, first, second = match.groups()
+    semester = {"1S": "1st Semester", "2S": "2nd Semester", "SUM": "Summer"}[prefix]
+    century = "20" if int(first) < 80 else "19"
+    return f"{century}{first}-{century}{second}", semester
+
+
+def _present_schedule(record: dict[str, Any]) -> dict[str, Any]:
+    sid = str(record.get("classscheduleid") or record.get("classScheduleId") or "")
+    year, semester = _period_from_id(sid)
+    return {"classScheduleId": sid, "academicYear": year, "semester": semester,
+            "timestamp": record.get("timestamp", "")}
+
+
+def _add_scope(record: dict[str, Any], uid: str, sid: str) -> dict[str, Any]:
+    item = dict(record)
+    item["userId"] = uid
+    item["classScheduleId"] = sid
+    return item
 
 
 def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
@@ -59,87 +320,68 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
         "DATA_DIR": Path(os.environ.get("SCHEDULER_DATA_DIR", base / "data")),
         "SOLVER_TIME_LIMIT": float(os.environ.get("SCHEDULER_TIME_LIMIT", "35.0")),
         "SESSION_TTL": 60 * 60 * 12,
-        "ALLOWED_ORIGINS": os.environ.get("ALLOWED_ORIGINS", ""),
     })
     if config_overrides:
         app.config.update(config_overrides)
-
-    # The frontend uses bearer tokens rather than cookies, so credentialed CORS
-    # is not required. Allow only explicitly configured frontend origins.
-    allowed_origins = {
-        origin.strip().rstrip("/")
-        for origin in str(app.config.get("ALLOWED_ORIGINS", "")).split(",")
-        if origin.strip()
-    }
-
-    @app.after_request
-    def add_cors_headers(response):
-        origin = request.headers.get("Origin", "").rstrip("/")
-        if origin and origin in allowed_origins:
-            response.headers["Access-Control-Allow-Origin"] = origin
-            response.headers["Vary"] = "Origin"
-            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-            response.headers["Access-Control-Max-Age"] = "600"
-        return response
     data_dir: Path = Path(app.config["DATA_DIR"])
     data_dir.mkdir(parents=True, exist_ok=True)
-    users_path = data_dir / "users.json"
-    FILES = {
-        "users": ("users.json", "users"),
-        "classSchedules": ("class_schedules.json", "classSchedules"),
-        "students": ("students.json", "students"),
-        "subjects": ("subjects.json", "subjects"),
-        "faculty": ("faculty_availability.json", "faculty"),
-        "facultyAvailability": ("faculty_availability.json", "facultyAvailability"),
-        "rooms": ("rooms.json", "rooms"),
-        "fixedSchedules": ("fixed_schedules.json", "fixedSchedules"),
-        "generatedSchedules": ("generated_schedules.json", "generatedSchedules"),
-        "subjectOfferings": ("subjects.json", "subjectOfferings"),
-    }
-    # The eight centralized JSON files are the complete persistent database.
-    # Initialize every root collection as empty and keep related collections in
-    # the same agreed file (subjects + offerings; faculty + availability).
-    DEFAULT_DATABASE = {
-        "users.json": {"users": []},
-        "class_schedules.json": {"classSchedules": []},
-        "students.json": {"students": []},
-        "subjects.json": {"subjects": [], "subjectOfferings": []},
-        "faculty_availability.json": {"faculty": [], "facultyAvailability": []},
-        "rooms.json": {"rooms": []},
-        "fixed_schedules.json": {"fixedSchedules": []},
-        "generated_schedules.json": {"generatedSchedules": []},
-    }
+
     for filename, defaults in DEFAULT_DATABASE.items():
         path = data_dir / filename
         if not path.exists():
             _write(path, defaults)
         else:
             current = _read(path, {})
-            if not isinstance(current, dict):
-                current = {}
-            changed = False
             for key, value in defaults.items():
-                if key not in current or not isinstance(current[key], list):
+                if not isinstance(current.get(key), list):
                     current[key] = value
-                    changed = True
-            if changed:
-                _write(path, current)
+            _write(path, current)
+    _migrate_existing_json(data_dir)
 
     def store_path(collection: str) -> tuple[Path, str]:
         filename, key = FILES[collection]
         return data_dir / filename, key
 
-    def load_list(path: Path, key: str) -> list[dict[str, Any]]:
-        return _read(path, {key: []}).get(key, [])
+    def load_collection(collection: str) -> list[dict[str, Any]]:
+        path, key = store_path(collection)
+        return _list(_read(path, {key: []}), key)
 
-    def save_list(path: Path, key: str, records: list[dict[str, Any]]) -> None:
-        # Update one collection without erasing other collections sharing the same JSON file.
+    def write_collection(collection: str, records: list[dict[str, Any]]) -> None:
+        path, key = store_path(collection)
         with WRITE_LOCK:
-            current = _read(path, {}) if path.exists() else {}
-            if not isinstance(current, dict): current = {}
+            current = _read(path, {key: []})
             current[key] = records
             _write(path, current)
+
+    def scoped_records(uid: str, sid: str, collection: str) -> list[dict[str, Any]]:
+        return [r for r in load_collection(collection)
+                if r.get("userId") == uid and r.get("classScheduleId") == sid]
+
+    def replace_scoped(uid: str, sid: str, collection: str, items: list[dict[str, Any]]) -> None:
+        with WRITE_LOCK:
+            current = load_collection(collection)
+            kept = [r for r in current if not (r.get("userId") == uid and r.get("classScheduleId") == sid)]
+            kept.extend(_add_scope(r, uid, sid) for r in items)
+            write_collection(collection, kept)
+
+    def get_configs(uid: str) -> list[dict[str, Any]]:
+        return [r for r in load_collection("classSchedules") if r.get("userId") == uid]
+
+    def owned_config(uid: str, sid: str) -> dict[str, Any] | None:
+        return next((r for r in get_configs(uid) if r.get("classscheduleid") == sid), None)
+
+    def config_is_ready(uid: str, sid: str) -> bool:
+        subjects = scoped_records(uid, sid, "subjects")
+        faculty = {r.get("facultyId"): r for r in scoped_records(uid, sid, "faculty")}
+        if not subjects:
+            return False
+        for subject in subjects:
+            assignment = subject.get("faculty") or {}
+            assigned = faculty.get(assignment.get("facultyId"))
+            if (float(subject.get("weeklyHours") or 0) <= 0 or not subject.get("cohorts")
+                    or not assigned or not assigned.get("availability")):
+                return False
+        return True
 
     def current_user() -> dict[str, Any] | None:
         token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
@@ -147,7 +389,7 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
         if not session or session[1] < time.time():
             SESSIONS.pop(token, None)
             return None
-        users = _read(users_path, {"users": []}).get("users", [])
+        users = load_collection("users")
         return next((u for u in users if u.get("userId") == session[0]), None)
 
     def require_user():
@@ -156,25 +398,26 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
             return None, (jsonify({"error": "Authentication required. Please sign in again."}), 401)
         return user, None
 
-    def get_configs(uid: str) -> list[dict[str, Any]]:
-        path, key = store_path("classSchedules")
-        return [x for x in load_list(path, key) if x.get("userId") == uid]
+    def need_owned_schedule(uid: str):
+        sid = str(request.args.get("classScheduleId", "")).strip()
+        if not sid or not owned_config(uid, sid):
+            return "", (jsonify({"error": "Select a valid ClassScheduler first."}), 400)
+        return sid, None
 
-    def get_collection(uid: str, sid: str, collection: str) -> list[dict[str, Any]]:
-        path, key = store_path(collection)
-        return [x for x in load_list(path, key) if x.get("userId") == uid and x.get("classScheduleId") == sid]
+    def generate_id(year: str, semester: str) -> str | None:
+        match = re.fullmatch(r"(\d{4})-(\d{4})", year)
+        prefix = {"1st Semester": "1S", "2nd Semester": "2S", "Summer": "SUM"}.get(semester)
+        if not match or not prefix:
+            return None
+        return f"{prefix}{match.group(1)[-2:]}-{match.group(2)[-2:]}"
 
-    def set_collection(uid: str, sid: str, collection: str, items: list[dict[str, Any]]) -> None:
-        path, key = store_path(collection)
-        with WRITE_LOCK:
-            records = load_list(path, key)
-            records = [x for x in records if not (x.get("userId") == uid and x.get("classScheduleId") == sid)]
-            for raw in items:
-                item = dict(raw)
-                item["userId"] = uid
-                item["classScheduleId"] = sid
-                records.append(item)
-            save_list(path, key, records)
+    def unique_schedule_id(base_id: str) -> str:
+        used = {str(r.get("classscheduleid") or "") for r in load_collection("classSchedules")}
+        sid, suffix = base_id, 2
+        while sid in used:
+            sid = f"{base_id}-{suffix}"
+            suffix += 1
+        return sid
 
     @app.get("/api/v1/health")
     def health():
@@ -183,20 +426,25 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     @app.get("/api/v1/auth/me")
     def auth_me():
         user, err = require_user()
-        if err: return err
-        return jsonify({"user": {"userId": user["userId"], "email": user.get("email", ""), "username": user.get("username", ""), "displayName": user.get("displayName", "")}})
+        if err:
+            return err
+        return jsonify({"user": {"userId": user["userId"], "email": user.get("email", ""),
+                                  "username": user.get("username", ""), "displayName": user.get("displayName", "")}})
 
     @app.post("/api/v1/auth/login")
     def login():
         body = request.get_json(silent=True) or {}
-        identity, password = str(body.get("username", body.get("email", ""))).strip().lower(), str(body.get("password", ""))
-        users = _read(users_path, {"users": []}).get("users", [])
-        user = next((u for u in users if identity in {str(u.get("email", "")).lower(), str(u.get("username", "")).lower()}), None)
+        identity = str(body.get("username", body.get("email", ""))).strip().lower()
+        password = str(body.get("password", ""))
+        users = load_collection("users")
+        user = next((u for u in users if identity in {str(u.get("email", "")).lower(),
+                                                       str(u.get("username", "")).lower()}), None)
         if not user or not check_password_hash(user.get("passwordHash", ""), password):
             return jsonify({"error": "Invalid username/email or password."}), 401
         token = secrets.token_urlsafe(36)
         SESSIONS[token] = (user["userId"], time.time() + app.config["SESSION_TTL"])
-        return jsonify({"token": token, "user": {"userId": user["userId"], "email": user["email"], "displayName": user.get("displayName", "")}})
+        return jsonify({"token": token, "user": {"userId": user["userId"], "email": user.get("email", ""),
+                                                   "displayName": user.get("displayName", "")}})
 
     @app.post("/api/v1/auth/register")
     def register():
@@ -208,20 +456,22 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
         if "@" not in email or not username or len(password) < 10:
             return jsonify({"error": "Enter a valid email, username, and a password with at least 10 characters."}), 400
         with WRITE_LOCK:
-            store = _read(users_path, {"users": []})
-            users = store.get("users", [])
-            if any(u.get("email", "").lower() == email or u.get("username", "").lower() == username for u in users):
+            users = load_collection("users")
+            if any(str(u.get("email", "")).lower() == email or str(u.get("username", "")).lower() == username for u in users):
                 return jsonify({"error": "That email or username is already registered."}), 409
             existing_ids = {str(u.get("userId", "")) for u in users}
             user_id = "USR" + secrets.token_hex(4).upper()
             while user_id in existing_ids:
                 user_id = "USR" + secrets.token_hex(4).upper()
             user = {"userId": user_id, "email": email, "username": username,
-                    "passwordHash": generate_password_hash(password), "displayName": display_name, "createdAt": datetime.now(timezone.utc).isoformat()}
-            users.append(user); _write(users_path, {"users": users})
+                    "passwordHash": generate_password_hash(password), "displayName": display_name,
+                    "createdAt": _now()}
+            users.append(user)
+            write_collection("users", users)
         token = secrets.token_urlsafe(36)
         SESSIONS[token] = (user["userId"], time.time() + app.config["SESSION_TTL"])
-        return jsonify({"token": token, "user": {"userId": user["userId"], "email": email, "username": username, "displayName": user["displayName"]}}), 201
+        return jsonify({"token": token, "user": {"userId": user["userId"], "email": email,
+                                                    "username": username, "displayName": display_name}}), 201
 
     @app.post("/api/v1/auth/logout")
     def logout():
@@ -229,411 +479,576 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
         SESSIONS.pop(token, None)
         return jsonify({"ok": True})
 
-    @app.route("/api/v1/master/<kind>", methods=["GET", "POST"])
-    def master_collection(kind: str):
-        if kind not in KINDS: return jsonify({"error": "Unknown master-data collection."}), 404
+    @app.route("/api/v1/scheduler-data/<kind>", methods=["GET", "POST"])
+    def scheduler_data_collection(kind: str):
+        if kind not in {"students", "subjects", "faculty", "rooms"}:
+            return jsonify({"error": "Unknown Scheduler Data collection."}), 404
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
-        sid = str(request.args.get("classScheduleId", "")).strip()
-        if not sid or not _owned_config(uid, sid): return jsonify({"error": "Select a valid ClassScheduler first."}), 400
-        collection = {"students":"students", "subjects":"subjects", "faculty":"faculty", "rooms":"rooms"}[kind]
-        path, key = store_path(collection)
+        sid, sid_error = need_owned_schedule(uid)
+        if sid_error:
+            return sid_error
         if request.method == "GET":
-            return jsonify({kind: get_collection(uid, sid, collection)})
+            return jsonify({kind: scoped_records(uid, sid, kind)})
+
         body = request.get_json(silent=True) or {}
-        record = body.get("record")
-        if not isinstance(record, dict): return jsonify({"error": "record must be an object."}), 400
-        record = dict(record); record["userId"] = uid; record["classScheduleId"] = sid
+        raw = body.get("record")
+        if not isinstance(raw, dict):
+            return jsonify({"error": "record must be an object."}), 400
+        record: dict[str, Any]
         if kind == "students":
-            name = str(record.get("name", "")).strip()
-            if not name: return jsonify({"error": "Full name is required."}), 400
-            record = {"name": name, "userId": uid, "classScheduleId": sid}
+            name = str(raw.get("name", "")).strip()
+            if not name:
+                return jsonify({"error": "Full name is required."}), 400
+            record = {"name": name}
             unique_field = "name"
         elif kind == "subjects":
-            code = str(record.get("subjectCode", "")).strip().upper()
-            name = str(record.get("subjectName", "")).strip()
-            try: hours = float(record.get("weeklyHours", record.get("hours", 0)))
-            except (TypeError, ValueError): hours = 0
-            if not code or not name or hours <= 0: return jsonify({"error": "Subject code, subject name, and positive weekly hours are required."}), 400
-            record = {"_id": record.get("_id", code), "subjectId": code, "subjectCode": code, "subjectName": name, "weeklyHours": hours, "userId": uid, "classScheduleId": sid}
+            code = str(raw.get("subjectCode", "")).strip().upper()
+            name = str(raw.get("subjectName", "")).strip()
+            if not code or not name:
+                return jsonify({"error": "Subject code and subject name are required."}), 400
+            record = {"subjectCode": code, "subjectName": name, "weeklyHours": 0,
+                      "preferredSessions": None, "userId": uid, "classScheduleId": sid,
+                      "cohorts": [], "faculty": {"facultyId": "", "name": ""}}
             unique_field = "subjectCode"
         elif kind == "faculty":
-            if not str(record.get("facultyId", "")).strip() or not str(record.get("name", "")).strip(): return jsonify({"error": "Faculty ID and full name are required."}), 400
-            record.setdefault("_id", record["facultyId"]); record.setdefault("subjectAssignments", [])
-            record["subjectAssignments"] = [str(x).strip().upper() for x in record.get("subjectAssignments", []) if str(x).strip()]
-            known_subjects = {str(x.get("subjectCode", "")).upper() for x in get_collection(uid, sid, "subjects")}
-            unknown = [x for x in record["subjectAssignments"] if x not in known_subjects]
-            if unknown: return jsonify({"error": f"Unknown subject code(s): {', '.join(unknown)}"}), 400
+            fid = str(raw.get("facultyId", "")).strip()
+            name = str(raw.get("name", "")).strip()
+            if not fid or not name:
+                return jsonify({"error": "Faculty ID and full name are required."}), 400
+            record = {"facultyId": fid, "name": name, "userId": uid,
+                      "classScheduleId": sid, "availability": []}
             unique_field = "facultyId"
         else:
-            if not str(record.get("roomId", "")).strip() or not str(record.get("roomName", "")).strip(): return jsonify({"error": "Room ID and room name are required."}), 400
-            record.setdefault("_id", record["roomId"]); record["capacity"] = int(record.get("capacity", 0) or 0)
+            room_id = str(raw.get("roomId", "")).strip()
+            number = str(raw.get("roomNumber", "")).strip()
+            try:
+                capacity = int(raw.get("capacity", 0))
+            except (TypeError, ValueError):
+                capacity = 0
+            room_type = str(raw.get("type", "")).strip()
+            if not room_id or not number or capacity <= 0 or not room_type:
+                return jsonify({"error": "Room ID, room number, positive capacity, and room type are required."}), 400
+            record = {"roomId": room_id, "roomNumber": number, "capacity": capacity,
+                      "type": room_type, "userId": uid, "classScheduleId": sid}
             unique_field = "roomId"
-        records = get_collection(uid, sid, collection)
-        if any(str(x.get(unique_field, "")).casefold() == str(record.get(unique_field, "")).casefold() and x.get("_id") != record.get("_id") for x in records):
-            return jsonify({"error": f"{unique_field} already exists in this ClassScheduler."}), 409
-        records = [x for x in records if x.get("_id") != record.get("_id")] + [record]
-        set_collection(uid, sid, collection, records)
-        return jsonify({"record": record}), 201
 
-    @app.route("/api/v1/master/<kind>/<record_id>", methods=["PUT", "DELETE"])
-    def master_record(kind: str, record_id: str):
-        if kind not in KINDS: return jsonify({"error": "Unknown master-data collection."}), 404
+        # Read, validate, and replace under one lock so concurrent requests
+        # cannot both pass a uniqueness check and overwrite each other.
+        with WRITE_LOCK:
+            records = scoped_records(uid, sid, kind)
+            value = str(record[unique_field]).casefold()
+            if any(str(r.get(unique_field, "")).casefold() == value for r in records):
+                return jsonify({"error": f"{unique_field} already exists in this ClassScheduler."}), 409
+            if kind == "rooms" and any(str(r.get("roomNumber", "")).casefold() == record["roomNumber"].casefold() for r in records):
+                return jsonify({"error": "roomNumber already exists in this ClassScheduler."}), 409
+            replace_scoped(uid, sid, kind, [*records, record])
+        return jsonify({"record": _add_scope(record, uid, sid)}), 201
+
+    @app.route("/api/v1/scheduler-data/<kind>/<record_id>", methods=["PUT", "DELETE"])
+    def scheduler_data_record(kind: str, record_id: str):
+        if kind not in {"students", "subjects", "faculty", "rooms"}:
+            return jsonify({"error": "Unknown Scheduler Data collection."}), 404
         user, err = require_user()
-        if err: return err
-        uid = user["userId"]; sid = str(request.args.get("classScheduleId", "")).strip()
-        if not sid or not _owned_config(uid, sid): return jsonify({"error": "Select a valid ClassScheduler first."}), 400
-        collection = {"students":"students", "subjects":"subjects", "faculty":"faculty", "rooms":"rooms"}[kind]
-        records = get_collection(uid, sid, collection)
-        record_key = "name" if kind == "students" else "_id"
-        found = next((x for x in records if str(x.get(record_key, "")) == record_id), None)
-        if not found: return jsonify({"error": "Record not found."}), 404
-        if request.method == "DELETE": records = [x for x in records if str(x.get(record_key, "")) != record_id]
-        else:
-            body = request.get_json(silent=True) or {}; updated = {**found, **body.get("record", {})}
-            updated.pop("_id", None) if kind == "students" else None
-            updated.update({"userId": uid, "classScheduleId": sid})
-            if kind == "students":
-                new_name = str(updated.get("name", "")).strip()
-                if not new_name: return jsonify({"error": "Full name is required."}), 400
-                if any(x.get("name", "").casefold() == new_name.casefold() and x.get("name") != found.get("name") for x in records):
-                    return jsonify({"error": "That student name already exists in this ClassScheduler."}), 409
-                updated["name"] = new_name
-            records = [updated if str(x.get(record_key, "")) == record_id else x for x in records]
-        set_collection(uid, sid, collection, records)
-        if kind == "students":
-            offerings = get_collection(uid, sid, "subjectOfferings")
-            old_name = found.get("name", "")
+        if err:
+            return err
+        uid = user["userId"]
+        sid, sid_error = need_owned_schedule(uid)
+        if sid_error:
+            return sid_error
+        with WRITE_LOCK:
+            key = {"students": "name", "subjects": "subjectCode", "faculty": "facultyId", "rooms": "roomId"}[kind]
+            records = scoped_records(uid, sid, kind)
+            found = next((r for r in records if str(r.get(key, "")) == record_id), None)
+            if not found:
+                return jsonify({"error": "Record not found."}), 404
+
             if request.method == "DELETE":
-                for offering in offerings:
-                    offering["cohorts"] = [name for name in offering.get("cohorts", []) if name != old_name]
+                records = [r for r in records if str(r.get(key, "")) != record_id]
+                replace_scoped(uid, sid, kind, records)
+                if kind == "students":
+                    all_subjects = scoped_records(uid, sid, "subjects")
+                    for subject in all_subjects:
+                        subject["cohorts"] = [n for n in subject.get("cohorts", []) if n != found["name"]]
+                    replace_scoped(uid, sid, "subjects", all_subjects)
+                elif kind == "faculty":
+                    all_subjects = scoped_records(uid, sid, "subjects")
+                    for subject in all_subjects:
+                        if (subject.get("faculty") or {}).get("facultyId") == found.get("facultyId"):
+                            subject["faculty"] = {"facultyId": "", "name": ""}
+                    replace_scoped(uid, sid, "subjects", all_subjects)
+                return jsonify({"ok": True})
+
+            body = request.get_json(silent=True) or {}
+            payload = body.get("record")
+            if not isinstance(payload, dict):
+                return jsonify({"error": "record must be an object."}), 400
+            updated = dict(found)
+            if kind == "students":
+                new_name = str(payload.get("name", "")).strip()
+                if not new_name:
+                    return jsonify({"error": "Full name is required."}), 400
+                updated = {"name": new_name, "userId": uid, "classScheduleId": sid}
+            elif kind == "subjects":
+                code = str(payload.get("subjectCode", found["subjectCode"])).strip().upper()
+                name = str(payload.get("subjectName", found["subjectName"])).strip()
+                if not code or not name:
+                    return jsonify({"error": "Subject code and subject name are required."}), 400
+                updated.update({"subjectCode": code, "subjectName": name})
+                if "weeklyHours" in payload:
+                    try:
+                        hours = float(payload["weeklyHours"])
+                    except (TypeError, ValueError):
+                        return jsonify({"error": "weeklyHours must be a number."}), 400
+                    if hours < 0 or hours > 60:
+                        return jsonify({"error": "weeklyHours must be between 0 and 60."}), 400
+                    updated["weeklyHours"] = hours
+                if "preferredSessions" in payload:
+                    raw_sessions = payload["preferredSessions"]
+                    if raw_sessions in (None, ""):
+                        updated["preferredSessions"] = None
+                    else:
+                        try:
+                            sessions = int(raw_sessions)
+                        except (TypeError, ValueError):
+                            return jsonify({"error": "preferredSessions must be null or an integer from 1 to 3."}), 400
+                        if sessions not in (1, 2, 3):
+                            return jsonify({"error": "preferredSessions must be null or an integer from 1 to 3."}), 400
+                        updated["preferredSessions"] = sessions
+                if "cohorts" in payload:
+                    cohorts = payload["cohorts"]
+                    if not isinstance(cohorts, list) or any(not isinstance(name, str) or not name.strip() for name in cohorts):
+                        return jsonify({"error": "cohorts must be an array of full student names."}), 400
+                    cohorts = list(dict.fromkeys(name.strip() for name in cohorts))
+                    saved_students = {r.get("name") for r in scoped_records(uid, sid, "students")}
+                    unknown = [name for name in cohorts if name not in saved_students]
+                    if unknown:
+                        return jsonify({"error": f"Unknown student name(s): {', '.join(unknown)}"}), 400
+                    updated["cohorts"] = cohorts
+                if "faculty" in payload:
+                    assignment = payload["faculty"]
+                    if not isinstance(assignment, dict):
+                        return jsonify({"error": "faculty must contain a facultyId and name."}), 400
+                    faculty_id = str(assignment.get("facultyId", "")).strip()
+                    if not faculty_id:
+                        updated["faculty"] = {"facultyId": "", "name": ""}
+                    else:
+                        selected_faculty = next((r for r in scoped_records(uid, sid, "faculty") if r.get("facultyId") == faculty_id), None)
+                        if not selected_faculty:
+                            return jsonify({"error": "Assigned faculty must exist in this ClassScheduler."}), 400
+                        updated["faculty"] = {"facultyId": faculty_id, "name": selected_faculty["name"]}
+            elif kind == "faculty":
+                fid = str(payload.get("facultyId", found["facultyId"])).strip()
+                name = str(payload.get("name", found["name"])).strip()
+                if not fid or not name:
+                    return jsonify({"error": "Faculty ID and full name are required."}), 400
+                updated.update({"facultyId": fid, "name": name})
+                if "availability" in payload:
+                    availability = payload["availability"]
+                    if not isinstance(availability, list):
+                        return jsonify({"error": "availability must be an array."}), 400
+                    normalized_availability = []
+                    for entry in availability:
+                        if not isinstance(entry, dict):
+                            return jsonify({"error": "Each availability entry must be an object."}), 400
+                        day = str(entry.get("day", "")).strip()
+                        times = entry.get("time")
+                        modality = str(entry.get("modality", "")).strip().lower()
+                        if day not in DAYS or not isinstance(times, list) or not times or modality not in {"onsite", "online", "hybrid"}:
+                            return jsonify({"error": "Availability requires a valid day, a time array, and Onsite, Online, or Hybrid modality."}), 400
+                        try:
+                            for time_range in times:
+                                if not isinstance(time_range, str):
+                                    raise ValueError("Each time range must be a string.")
+                                start_minute, end_minute = parse_time_range(time_range)
+                                # Mirror scheduler_engine.py exactly: onsite Mon-Fri 07:00-18:00;
+                                # online Mon-Sat 07:00-21:00; hybrid uses weekday combined window.
+                                if modality == "onsite":
+                                    allowed_days, lower, upper = set(DAYS[:5]), 7 * 60, 18 * 60
+                                elif modality == "online":
+                                    allowed_days, lower, upper = set(DAYS), 7 * 60, 21 * 60
+                                else:  # Hybrid is weekday-only in the engine and uses the combined window.
+                                    allowed_days, lower, upper = set(DAYS[:5]), 7 * 60, 21 * 60
+                                if day not in allowed_days:
+                                    allowed = "Monday–Saturday" if modality == "online" else "Monday–Friday"
+                                    return jsonify({"error": f"{modality.title()} availability is not allowed on {day}. Allowed days: {allowed}."}), 400
+                                if start_minute < lower or end_minute > upper:
+                                    return jsonify({"error": f"{modality.title()} availability must be within {lower // 60:02d}:00–{upper // 60:02d}:00. Invalid range: {time_range}."}), 400
+                        except ValueError as exc:
+                            return jsonify({"error": f"Invalid faculty availability time: {exc}"}), 400
+                        normalized_availability.append({"day": day, "time": [str(t).strip() for t in times],
+                                                        "modality": modality.title()})
+                    updated["availability"] = normalized_availability
             else:
-                new_name = updated.get("name", old_name)
-                for offering in offerings:
-                    offering["cohorts"] = [new_name if name == old_name else name for name in offering.get("cohorts", [])]
-            set_collection(uid, sid, "subjectOfferings", offerings)
-        if kind == "subjects" and request.method == "DELETE":
-            subject_code = str(found.get("subjectCode", "")).upper()
-            offerings = [x for x in get_collection(uid, sid, "subjectOfferings") if str(x.get("subjectId", "")).upper() != subject_code]
-            set_collection(uid, sid, "subjectOfferings", offerings)
-            faculty_rows = get_collection(uid, sid, "faculty")
-            for faculty_row in faculty_rows:
-                faculty_row["subjectAssignments"] = [x for x in faculty_row.get("subjectAssignments", []) if str(x).upper() != subject_code]
-            set_collection(uid, sid, "faculty", faculty_rows)
-            availability_rows = [x for x in get_collection(uid, sid, "facultyAvailability") if str(x.get("subjectId", "")).upper() != subject_code]
-            set_collection(uid, sid, "facultyAvailability", availability_rows)
-        if kind == "faculty" and request.method == "DELETE":
-            faculty_id = str(found.get("facultyId", ""))
-            set_collection(uid, sid, "subjectOfferings", [x for x in get_collection(uid, sid, "subjectOfferings") if str(x.get("facultyId", "")) != faculty_id])
-            set_collection(uid, sid, "facultyAvailability", [x for x in get_collection(uid, sid, "facultyAvailability") if str(x.get("facultyId", "")) != faculty_id])
-        return jsonify({"ok": True})
+                room_id = str(payload.get("roomId", found["roomId"])).strip()
+                number = str(payload.get("roomNumber", found["roomNumber"])).strip()
+                room_type = str(payload.get("type", found["type"])).strip()
+                try:
+                    capacity = int(payload.get("capacity", found["capacity"]))
+                except (TypeError, ValueError):
+                    capacity = 0
+                if not room_id or not number or capacity <= 0 or not room_type:
+                    return jsonify({"error": "Room ID, room number, positive capacity, and room type are required."}), 400
+                updated.update({"roomId": room_id, "roomNumber": number, "capacity": capacity, "type": room_type})
+            updated["userId"] = uid
+            updated["classScheduleId"] = sid
+
+            new_key_value = str(updated.get(key, ""))
+            if any(str(r.get(key, "")).casefold() == new_key_value.casefold() and r.get(key) != found.get(key) for r in records):
+                return jsonify({"error": f"{key} already exists in this ClassScheduler."}), 409
+            if kind == "rooms" and any(str(r.get("roomNumber", "")).casefold() == updated["roomNumber"].casefold() and r is not found for r in records):
+                return jsonify({"error": "roomNumber already exists in this ClassScheduler."}), 409
+            records = [updated if r is found else r for r in records]
+            replace_scoped(uid, sid, kind, records)
+
+            if kind == "students" and updated["name"] != found["name"]:
+                all_subjects = scoped_records(uid, sid, "subjects")
+                for subject in all_subjects:
+                    subject["cohorts"] = [updated["name"] if n == found["name"] else n for n in subject.get("cohorts", [])]
+                replace_scoped(uid, sid, "subjects", all_subjects)
+            if kind == "faculty" and (updated["facultyId"] != found["facultyId"] or updated["name"] != found["name"]):
+                all_subjects = scoped_records(uid, sid, "subjects")
+                for subject in all_subjects:
+                    assignment = subject.get("faculty") or {}
+                    if assignment.get("facultyId") == found["facultyId"]:
+                        subject["faculty"] = {"facultyId": updated["facultyId"], "name": updated["name"]}
+                replace_scoped(uid, sid, "subjects", all_subjects)
+            return jsonify({"record": updated})
 
     @app.route("/api/v1/schedules", methods=["GET", "POST"])
     def schedules():
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
         if request.method == "GET":
-            items = get_configs(uid)
-            for item in items:
-                generated = [r for r in get_collection(uid, item["classScheduleId"], "generatedSchedules")]
-                item["status"] = "Generated" if generated else ("Ready to Generate" if _configuration_ready(uid, item["classScheduleId"]) else "In Progress")
-            return jsonify({"classSchedules": items})
+            response = []
+            for raw in get_configs(uid):
+                item = _present_schedule(raw)
+                generated = [r for r in scoped_records(uid, item["classScheduleId"], "generatedSchedules")]
+                item["status"] = "Generated" if generated else ("Ready to Generate" if config_is_ready(uid, item["classScheduleId"]) else "In Progress")
+                response.append(item)
+            response.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+            return jsonify({"classSchedules": response})
+
         body = request.get_json(silent=True) or {}
-        year, semester = str(body.get("academicYear", "")).strip(), str(body.get("semester", "")).strip()
-        if not year or not semester: return jsonify({"error": "Academic year and semester are required."}), 400
-        match = __import__("re").match(r"^(\d{4})-(\d{4})$", year)
-        if not match: return jsonify({"error": "Academic year must use YYYY-YYYY format."}), 400
-        prefix = {"1st Semester":"1S", "2nd Semester":"2S", "Summer":"SUM"}.get(semester)
-        if not prefix: return jsonify({"error": "Select a valid semester."}), 400
-        base_sid = f"{prefix}{match.group(1)[-2:]}-{match.group(2)[-2:]}"
-        cfg_path, cfg_key = store_path("classSchedules")
-        all_configs = load_list(cfg_path, cfg_key)
-        sid = base_sid; suffix = 2
-        while any(x.get("classScheduleId") == sid for x in all_configs):
-            sid = f"{base_sid}-{suffix}"; suffix += 1
-        with WRITE_LOCK: items = get_configs(uid)
-        item = {"classScheduleId": sid, "academicYear": year, "semester": semester, "userId": uid,
-                "createdAt": datetime.now(timezone.utc).isoformat(), "updatedAt": datetime.now(timezone.utc).isoformat()}
-        items.append(item)
+        year = str(body.get("academicYear", "")).strip()
+        semester = str(body.get("semester", "")).strip()
+        base_id = generate_id(year, semester)
+        if not base_id:
+            return jsonify({"error": "Enter an academic year in YYYY-YYYY format and select a valid semester."}), 400
         with WRITE_LOCK:
-            path, key = store_path("classSchedules"); all_items = load_list(path, key); all_items = [x for x in all_items if x.get("userId") != uid] + items; save_list(path, key, all_items)
-        for collection in COLLECTIONS: set_collection(uid, sid, collection, [])
-        set_collection(uid, sid, "fixedSchedules", [
-            {"id": "FIX-CHAPEL", "name": "Chapel", "day": "Tuesday", "startTime": "09:00", "endTime": "10:00"},
-            {"id": "FIX-ASSEMBLY", "name": "Student Assembly", "day": "Tuesday", "startTime": "10:00", "endTime": "11:00"},
-        ])
-        return jsonify({"classSchedule": {**item, "status": "In Progress"}}), 201
-
-    def _owned_config(uid: str, sid: str):
-        return next((x for x in get_configs(uid) if x.get("classScheduleId") == sid), None)
-
-    def _configuration_ready(uid: str, sid: str) -> bool:
-        offers = get_collection(uid, sid, "subjectOfferings")
-        avail = get_collection(uid, sid, "facultyAvailability")
-        if not offers or not avail:
-            return False
-        available_faculty = {str(a.get("facultyId")) for a in avail}
-        return all(o.get("facultyId") and str(o.get("facultyId")) in available_faculty and o.get("cohorts") and float(o.get("weeklyHours", 0) or 0) > 0 for o in offers)
+            sid = unique_schedule_id(base_id)
+            timestamp = _now()
+            record = {"classscheduleid": sid, "userId": uid, "timestamp": timestamp}
+            write_collection("classSchedules", [*load_collection("classSchedules"), record])
+        return jsonify({"classSchedule": _present_schedule(record)}), 201
 
     @app.get("/api/v1/schedules/<sid>")
-    def load_config(sid: str):
+    def load_schedule_data(sid: str):
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
-        meta = _owned_config(uid, sid)
-        if not meta: return jsonify({"error": "Class schedule not found."}), 404
-        return jsonify({"classSchedule": meta, **{c: get_collection(uid, sid, c) for c in COLLECTIONS}})
+        metadata = owned_config(uid, sid)
+        if not metadata:
+            return jsonify({"error": "ClassScheduler not found."}), 404
+        return jsonify({
+            "classSchedule": _present_schedule(metadata),
+            "subjects": scoped_records(uid, sid, "subjects"),
+            "students": scoped_records(uid, sid, "students"),
+            "faculty": scoped_records(uid, sid, "faculty"),
+            "rooms": scoped_records(uid, sid, "rooms"),
+            "fixedsched": scoped_records(uid, sid, "fixedsched"),
+        })
 
     @app.post("/api/v1/schedules/<sid>/duplicate")
     def duplicate_schedule(sid: str):
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
-        source = _owned_config(uid, sid)
-        if not source: return jsonify({"error": "Class schedule not found."}), 404
-        body = request.get_json(silent=True) or {}
-        year = str(body.get("academicYear", "")).strip()
-        semester = str(body.get("semester", "")).strip()
-        match = __import__("re").match(r"^(\d{4})-(\d{4})$", year)
-        prefix = {"1st Semester":"1S", "2nd Semester":"2S", "Summer":"SUM"}.get(semester)
-        if not match or not prefix: return jsonify({"error": "Provide a valid academic year (YYYY-YYYY) and semester."}), 400
-        base_sid = f"{prefix}{match.group(1)[-2:]}-{match.group(2)[-2:]}"
-        cfg_path, cfg_key = store_path("classSchedules"); all_cfgs = load_list(cfg_path, cfg_key)
-        new_sid = base_sid; n = 2
-        while any(x.get("classScheduleId") == new_sid for x in all_cfgs): new_sid = f"{base_sid}-{n}"; n += 1
-        now = datetime.now(timezone.utc).isoformat()
-        clone = {"classScheduleId": new_sid, "academicYear": year, "semester": semester, "userId": uid,
-                 "createdAt": now, "updatedAt": now, "duplicatedFrom": sid}
         with WRITE_LOCK:
-            all_cfgs.append(clone); save_list(cfg_path, cfg_key, all_cfgs)
-            for collection in ("students", "subjects", "faculty", "rooms", "subjectOfferings", "facultyAvailability", "fixedSchedules"):
+            source = owned_config(uid, sid)
+            if not source:
+                return jsonify({"error": "ClassScheduler not found."}), 404
+            body = request.get_json(silent=True) or {}
+            base_id = generate_id(str(body.get("academicYear", "")).strip(), str(body.get("semester", "")).strip())
+            if not base_id:
+                return jsonify({"error": "Provide a valid academic year (YYYY-YYYY) and semester."}), 400
+            new_sid = unique_schedule_id(base_id)
+            timestamp = _now()
+            clone = {"classscheduleid": new_sid, "userId": uid, "timestamp": timestamp}
+            write_collection("classSchedules", [*load_collection("classSchedules"), clone])
+            for collection in ("students", "subjects", "faculty", "rooms", "fixedsched"):
                 copied = []
-                for record in get_collection(uid, sid, collection):
-                    item = dict(record); item.pop("id", None) if collection in {"subjectOfferings", "facultyAvailability", "fixedSchedules"} else None
-                    item.pop("_id", None) if collection in {"students", "subjects", "faculty", "rooms"} else None
-                    item["userId"] = uid; item["classScheduleId"] = new_sid
-                    if collection in {"subjectOfferings", "facultyAvailability", "fixedSchedules"}: item["id"] = f"{collection[:3].upper()}-{uuid.uuid4().hex[:10]}"
-                    elif collection != "students": item["_id"] = f"{collection[:3].upper()}-{uuid.uuid4().hex[:10]}"
+                for row in scoped_records(uid, sid, collection):
+                    item = dict(row)
+                    item["userId"] = uid
+                    item["classScheduleId"] = new_sid
+                    if collection == "faculty":
+                        item["availability"] = [dict(a, time=list(a.get("time") or [])) for a in item.get("availability", [])]
                     copied.append(item)
-                set_collection(uid, new_sid, collection, copied)
-        return jsonify({"classSchedule": {**clone, "status": "In Progress"}}), 201
+                replace_scoped(uid, new_sid, collection, copied)
+        return jsonify({"classSchedule": _present_schedule(clone)}), 201
 
-    @app.put("/api/v1/schedules/<sid>/<collection>")
-    def update_config_collection(sid: str, collection: str):
+    @app.put("/api/v1/schedules/<sid>/fixedsched")
+    def save_fixed_schedules(sid: str):
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
-        if not _owned_config(uid, sid): return jsonify({"error": "Class schedule not found."}), 404
-        if collection not in COLLECTIONS: return jsonify({"error": "Unknown configuration collection."}), 404
-        body = request.get_json(silent=True) or {}
-        items = body.get(collection)
-        if not isinstance(items, list) or any(not isinstance(x, dict) for x in items): return jsonify({"error": f"{collection} must be an array of objects."}), 400
-        normalized=[]
-        for raw in items:
-            item=dict(raw); item.setdefault("id", f"{collection[:3].upper()}-{uuid.uuid4().hex[:10]}")
-            item["userId"] = uid; item["classScheduleId"] = sid; normalized.append(item)
-        if collection == "facultyAvailability":
-            faculty_records = {str(x.get("facultyId")): x for x in get_collection(uid, sid, "faculty")}
-            subject_codes = {str(x.get("subjectCode", "")).upper() for x in get_collection(uid, sid, "subjects")}
-            for entry in normalized:
-                faculty = faculty_records.get(str(entry.get("facultyId", "")))
-                if not faculty:
-                    return jsonify({"error": "Availability must reference a faculty member saved in this ClassScheduler."}), 400
-                subject_code = str(entry.get("subjectId", "")).upper()
-                if subject_code and (subject_code not in subject_codes or subject_code not in [str(x).upper() for x in faculty.get("subjectAssignments", [])]):
-                    return jsonify({"error": "Availability must reference a subject assigned to the selected faculty member."}), 400
-                if entry.get("day") not in DAYS:
-                    return jsonify({"error": "Select a valid availability day."}), 400
-                try:
-                    start_min = parse_time_to_minutes(str(entry.get("startTime", "")))
-                    end_min = parse_time_to_minutes(str(entry.get("endTime", "")))
-                except ValueError:
-                    return jsonify({"error": "Availability start and end times must be valid."}), 400
-                if end_min <= start_min:
-                    return jsonify({"error": "Availability end time must be later than start time."}), 400
-                if str(entry.get("modality", "")).lower() not in {"onsite", "online", "hybrid"}:
-                    return jsonify({"error": "Availability modality must be onsite, online, or hybrid."}), 400
-        if collection == "fixedSchedules":
-            # These institution-wide blocks are mandatory and cannot be removed or shifted.
-            mandatory = [
-                {"id": "FIX-CHAPEL", "name": "Chapel", "day": "Tuesday", "startTime": "09:00", "endTime": "10:00", "userId": uid, "classScheduleId": sid},
-                {"id": "FIX-ASSEMBLY", "name": "Student Assembly", "day": "Tuesday", "startTime": "10:00", "endTime": "11:00", "userId": uid, "classScheduleId": sid},
-            ]
-            normalized = [x for x in normalized if x.get("id") not in {"FIX-CHAPEL", "FIX-ASSEMBLY"}] + mandatory
         with WRITE_LOCK:
-            set_collection(uid, sid, collection, normalized)
-            configs = get_configs(uid)
-            for cfg in configs:
-                if cfg.get("classScheduleId") == sid:
-                    cfg["updatedAt"] = datetime.now(timezone.utc).isoformat()
-            path, key = store_path("classSchedules"); all_items = load_list(path, key); by_id = {x.get("classScheduleId"): x for x in all_items}; by_id.update({x.get("classScheduleId"): x for x in configs}); save_list(path, key, list(by_id.values()))
-        return jsonify({collection: normalized, "saved": True})
+            if not owned_config(uid, sid):
+                return jsonify({"error": "ClassScheduler not found."}), 404
+            body = request.get_json(silent=True) or {}
+            incoming = body.get("fixedsched")
+            if not isinstance(incoming, list) or any(not isinstance(x, dict) for x in incoming):
+                return jsonify({"error": "fixedsched must be an array of objects."}), 400
+            normalized = []
+            for row in incoming:
+                name = str(row.get("subjectName", "")).strip()
+                day = str(row.get("day", "")).strip()
+                time_range = str(row.get("time", "")).strip()
+                if not name or day not in DAYS or not time_range:
+                    return jsonify({"error": "Each fixed schedule needs a name, valid day, and time range."}), 400
+                try:
+                    parse_time_range(time_range)
+                except ValueError as exc:
+                    return jsonify({"error": f"Invalid fixed schedule time: {exc}"}), 400
+                normalized.append({"subjectName": name, "day": day, "time": time_range,
+                                   "roomNumber": str(row.get("roomNumber", "")).strip(),
+                                   "userId": uid, "classScheduleId": sid})
+            replace_scoped(uid, sid, "fixedsched", normalized)
+            return jsonify({"fixedsched": normalized, "saved": True})
 
     @app.post("/api/v1/schedules/<sid>/generate")
     def generate_schedule(sid: str):
         user, err = require_user()
-        if err: return err
+        if err:
+            return err
         uid = user["userId"]
-        meta = _owned_config(uid, sid)
-        if not meta: return jsonify({"error": "Class schedule not found."}), 404
-        offerings = get_collection(uid, sid, "subjectOfferings")
-        availability = get_collection(uid, sid, "facultyAvailability")
-        fixed = get_collection(uid, sid, "fixedSchedules")
-        if not offerings: return jsonify({"error": "Add at least one subject offering before generating a timetable."}), 422
-        master = {k: get_collection(uid, sid, {"subjects":"subjects", "faculty":"faculty", "rooms":"rooms", "students":"students"}[k]) for k in KINDS}
-        faculty_by_id = {str(x.get("facultyId")): x for x in master["faculty"]}
-        subject_by_id = {str(x.get("subjectId")): x for x in master["subjects"]}
-        rooms = master["rooms"]
-        errors=[]; engine_subjects=[]; engine_faculty=[]
-        for o in offerings:
-            sub=subject_by_id.get(str(o.get("subjectId"))); fac=faculty_by_id.get(str(o.get("facultyId")))
-            if not sub: errors.append(f"Offering {o.get('id')} refers to a missing subject."); continue
-            if not fac: errors.append(f"{sub.get('subjectCode','Subject')} has no valid faculty member."); continue
-            assigned_codes = [str(x).upper() for x in (fac.get("subjectAssignments") or [])]
-            if str(sub.get("subjectCode", "")).upper() not in assigned_codes:
-                errors.append(f"{fac.get('name', fac.get('facultyId'))} is not assigned to {sub.get('subjectCode', 'this subject')}.")
-            if not o.get("cohorts"): errors.append(f"{sub.get('subjectCode','Subject')} has no enrolled students.")
-            if not o.get("weeklyHours"): errors.append(f"{sub.get('subjectCode','Subject')} has no weekly hours.")
-            cohorts=[str(x) for x in o.get("cohorts", [])]
-            valid_names = {str(st.get("name", "")) for st in master["students"]}
-            missing_names = [name for name in cohorts if name not in valid_names]
-            if missing_names: errors.append(f"{sub.get('subjectCode','Subject')} references students not saved in this ClassScheduler: {', '.join(missing_names)}")
-            fac_name=fac.get("name") or f"{fac.get('firstName','')} {fac.get('lastName','')}".strip()
-            engine_subjects.append({"subjectCode":sub.get("subjectCode", sub.get("subjectId")), "subjectName":sub.get("subjectName", ""),
-                "weeklyHours":float(o.get("weeklyHours", sub.get("hours", 0))), "preferredSessions":int(o["preferredSessions"]) if o.get("preferredSessions") else None,
-                "cohorts":cohorts, "faculty":{"facultyId":str(fac.get("facultyId")), "name":fac_name}, "userId":uid, "classScheduleId":sid})
-        if errors: return jsonify({"error": "Configuration needs attention before generation.", "details": errors}), 422
-        for fac in master["faculty"]:
-            entries=[a for a in availability if str(a.get("facultyId")) == str(fac.get("facultyId"))]
-            if entries:
-                engine_faculty.append({"facultyId":str(fac.get("facultyId")), "name":fac.get("name") or f"{fac.get('firstName','')} {fac.get('lastName','')}".strip(),
-                    "userId":uid, "classScheduleId":sid, "availability":[{"day":a.get("day"), "time":[a.get("startTime"),a.get("endTime")], "modality":a.get("modality","Onsite")} for a in entries]})
-        if any(not any(str(a.get("facultyId")) == str(o.get("facultyId")) for a in availability) for o in offerings):
-            return jsonify({"error": "At least one assigned faculty member has no availability entered.", "details": ["Add availability for every faculty member assigned to an offering."]}), 422
-        engine_rooms=[]
-        for r in rooms:
-            number=str(r.get("roomId", "")).replace("ROOM-", "")
-            if number:
-                engine_rooms.append({"roomId":number,"roomNumber":number,"capacity":int(r.get("capacity",0) or 0),"type":r.get("roomType","Classroom"),"userId":uid,"classScheduleId":sid})
-        engine_fixed=[{"subjectCode":"FIXED", "subjectName":f.get("name", "Fixed Event"), "day":f.get("day"), "time":[f.get("startTime"),f.get("endTime")], "modality":"onsite", "cohorts":[], "userId":uid,"classScheduleId":sid} for f in fixed]
-        engine_temp = tempfile.TemporaryDirectory(prefix="gcc-scheduler-engine-")
-        engine_dir = Path(engine_temp.name)
+        if not owned_config(uid, sid):
+            return jsonify({"error": "ClassScheduler not found."}), 404
         try:
-            _write(engine_dir/"classScheduleID.json", {"classSchedules":[{"classscheduleid":sid,"userId":uid,"operatingDays":DAYS,"dayModalities":{d:"mixed" for d in DAYS},"slotMinutes":30,"virtualChannels":[f"VROOM-{i+1:02d}" for i in range(max(1,len(engine_subjects)))]}]})
-            _write(engine_dir/"subjects.json", {"subjects":engine_subjects})
-            _write(engine_dir/"facultyAvailability.json", {"faculties":engine_faculty})
-            _write(engine_dir/"roomAvailability.json", {"rooms":engine_rooms})
-            _write(engine_dir/"fixedSchedule.json", {"fixedsched":engine_fixed})
-            scoped=load_and_scope_data(engine_dir, uid, sid)
-            result=optimize_schedule(scoped, time_limit_seconds=float(app.config["SOLVER_TIME_LIMIT"]))
-            run_id=uuid.uuid4().hex[:12]
-            serialized={day:[asdict(x) for x in sessions] for day, sessions in result.scheduleByDay.items()}
-            final_status=result.diagnostics.get("finalStatus", "NO_VALID_SCHEDULE")
-            if final_status != "SCHEDULED" or not result.validation.get("valid"):
-                return jsonify({"error":"No valid timetable could be generated under the current constraints.", "finalStatus":final_status,"validation":result.validation,"diagnostics":result.diagnostics}),422
-            run={"runId":run_id,"generatedAt":datetime.now(timezone.utc).isoformat(),"finalStatus":final_status,"solverStatus":result.solverStatus,"schedule":serialized,"validation":result.validation,"diagnostics":result.diagnostics}
-            run["userId"] = uid; run["classScheduleId"] = sid
+            # The engine loader receives the exact same centralized JSON files
+            # that Scheduler Data and Generate Schedule read and update.
             with WRITE_LOCK:
-                path, key = store_path("generatedSchedules"); runs = load_list(path, key); runs.append(run); save_list(path, key, runs)
-            return jsonify(run),200
+                raw_meta = _read(data_dir / "class_schedules.json", {"classSchedules": []})
+                raw_faculty = _read(data_dir / "faculty_availability.json", {"faculty": []})
+                raw_rooms = _read(data_dir / "rooms.json", {"rooms": []})
+                raw_fixed = _read(data_dir / "fixed_schedules.json", {"fixedsched": []})
+                raw_subjects = _read(data_dir / "subjects.json", {"subjects": []})
+                student_names = {str(r.get("name", "")) for r in scoped_records(uid, sid, "students")}
+                target_subjects = [r for r in scoped_records(uid, sid, "subjects")]
+                target_faculty = scoped_records(uid, sid, "faculty")
+            if not target_subjects:
+                return jsonify({"error": "Add at least one subject before generating a timetable."}), 422
+            problems = []
+            for subject in target_subjects:
+                code = subject.get("subjectCode", "Subject")
+                if float(subject.get("weeklyHours") or 0) <= 0:
+                    problems.append(f"{code}: configure positive weekly hours.")
+                if not subject.get("cohorts"):
+                    problems.append(f"{code}: select at least one enrolled student.")
+                unknown = [n for n in subject.get("cohorts", []) if n not in student_names]
+                if unknown:
+                    problems.append(f"{code}: these names are not saved students: {', '.join(unknown)}")
+                assignment = subject.get("faculty") or {}
+                if not assignment.get("facultyId"):
+                    problems.append(f"{code}: assign a faculty member.")
+                faculty_row = next((f for f in target_faculty
+                                    if f.get("facultyId") == assignment.get("facultyId")), None)
+                if not faculty_row:
+                    problems.append(f"{code}: the assigned faculty record does not exist.")
+                elif not faculty_row.get("availability"):
+                    problems.append(f"{faculty_row.get('name', assignment.get('facultyId'))}: add availability.")
+            if problems:
+                return jsonify({"error": "Configuration needs attention before generation.", "details": problems}), 422
+
+            scoped = load_and_scope_records(raw_meta, raw_faculty, raw_rooms, raw_fixed, raw_subjects, uid, sid)
+            result = optimize_schedule(scoped, time_limit_seconds=float(app.config["SOLVER_TIME_LIMIT"]))
+            final_status = result.diagnostics.get("finalStatus", "NO_VALID_SCHEDULE")
+            if final_status != "SCHEDULED" or not result.validation.get("valid"):
+                return jsonify({"error": "No valid timetable could be generated under the current constraints.",
+                                "finalStatus": final_status, "validation": result.validation,
+                                "diagnostics": result.diagnostics}), 422
+            run_id = uuid.uuid4().hex[:12]
+            serialized = {day: [asdict(item) for item in sessions]
+                          for day, sessions in result.scheduleByDay.items()}
+            run = {"runId": run_id, "generatedAt": _now(), "finalStatus": final_status,
+                   "solverStatus": result.solverStatus, "schedule": serialized,
+                   "validation": result.validation, "diagnostics": result.diagnostics,
+                   "userId": uid, "classScheduleId": sid}
+            with WRITE_LOCK:
+                write_collection("generatedSchedules", [*load_collection("generatedSchedules"), run])
+            return jsonify(run), 200
         except ScheduleAPIError as exc:
-            return jsonify({"error":exc.message,"details":exc.details}),exc.status_code
+            return jsonify({"error": exc.message, "details": exc.details}), exc.status_code
         except Exception as exc:
             app.logger.exception("Schedule generation failed")
-            return jsonify({"error":f"Scheduling failed: {exc}"}),500
-        finally:
-            engine_temp.cleanup()
+            return jsonify({"error": f"Scheduling failed: {exc}"}), 500
 
     @app.get("/api/v1/generated")
     def generated_list():
-        user, err=require_user()
-        if err:return err
-        uid=user["userId"]; result=[]
-        for cfg in get_configs(uid):
-            for run in get_collection(uid, cfg["classScheduleId"], "generatedSchedules"):
-                result.append({"classScheduleId":cfg["classScheduleId"],"academicYear":cfg["academicYear"],"semester":cfg["semester"],"runId":run["runId"],"generatedAt":run["generatedAt"],"finalStatus":run["finalStatus"]})
-        return jsonify({"generatedSchedules":result})
+        user, err = require_user()
+        if err:
+            return err
+        uid = user["userId"]
+        result = []
+        for run in load_collection("generatedSchedules"):
+            if run.get("userId") != uid:
+                continue
+            metadata = owned_config(uid, str(run.get("classScheduleId", "")))
+            if not metadata:
+                continue
+            result.append({**_present_schedule(metadata), "runId": run.get("runId"),
+                           "generatedAt": run.get("generatedAt"), "finalStatus": run.get("finalStatus")})
+        result.sort(key=lambda x: x.get("generatedAt", ""), reverse=True)
+        return jsonify({"generatedSchedules": result})
 
     @app.get("/api/v1/generated/<sid>/<run_id>")
     def generated_detail(sid: str, run_id: str):
-        user,err=require_user()
-        if err:return err
-        uid=user["userId"]
-        if not _owned_config(uid,sid):return jsonify({"error":"Class schedule not found."}),404
-        runs=get_collection(uid,sid,"generatedSchedules")
-        run=next((r for r in runs if r.get("runId")==run_id),None)
-        if not run:return jsonify({"error":"Generated timetable not found."}),404
-        return jsonify(run)
+        user, err = require_user()
+        if err:
+            return err
+        uid = user["userId"]
+        if not owned_config(uid, sid):
+            return jsonify({"error": "ClassScheduler not found."}), 404
+        run = next((r for r in scoped_records(uid, sid, "generatedSchedules") if r.get("runId") == run_id), None)
+        if not run:
+            return jsonify({"error": "Generated timetable not found."}), 404
+        return jsonify({**run, "classScheduleId": sid, **_period_fields_for_response(sid)})
 
     @app.delete("/api/v1/generated/<sid>/<run_id>")
     def delete_generated(sid: str, run_id: str):
-        user,err=require_user()
-        if err:return err
-        uid=user["userId"]
-        if not _owned_config(uid,sid):return jsonify({"error":"Class schedule not found."}),404
-        p, key = store_path("generatedSchedules"); all_runs = load_list(p, key); runs = get_collection(uid,sid,"generatedSchedules")
-        new=[r for r in runs if r.get("runId")!=run_id]
-        if len(new)==len(runs):return jsonify({"error":"Generated timetable not found."}),404
-        save_list(p,key,[x for x in all_runs if not (x.get("userId")==uid and x.get("classScheduleId")==sid and x.get("runId")==run_id)])
-        return jsonify({"ok":True})
+        user, err = require_user()
+        if err:
+            return err
+        uid = user["userId"]
+        if not owned_config(uid, sid):
+            return jsonify({"error": "ClassScheduler not found."}), 404
+        with WRITE_LOCK:
+            all_runs = load_collection("generatedSchedules")
+            filtered = [r for r in all_runs if not (r.get("userId") == uid and r.get("classScheduleId") == sid and r.get("runId") == run_id)]
+            if len(filtered) == len(all_runs):
+                return jsonify({"error": "Generated timetable not found."}), 404
+            write_collection("generatedSchedules", filtered)
+        return jsonify({"ok": True})
 
     @app.delete("/api/v1/schedules/<sid>")
-    def delete_config(sid: str):
-        user,err=require_user()
-        if err:return err
-        uid=user["userId"]; items=get_configs(uid)
-        if not any(x.get("classScheduleId")==sid for x in items):return jsonify({"error":"Class schedule not found."}),404
+    def delete_schedule(sid: str):
+        user, err = require_user()
+        if err:
+            return err
+        uid = user["userId"]
+        if not owned_config(uid, sid):
+            return jsonify({"error": "ClassScheduler not found."}), 404
         with WRITE_LOCK:
-            path, key = store_path("classSchedules"); all_items = load_list(path, key); save_list(path, key, [x for x in all_items if not (x.get("userId")==uid and x.get("classScheduleId")==sid)])
-            for collection in ("students", "subjects", "faculty", "rooms", "subjectOfferings", "facultyAvailability", "fixedSchedules", "generatedSchedules"):
-                set_collection(uid, sid, collection, [])
-        return jsonify({"ok":True})
+            meta = [r for r in load_collection("classSchedules")
+                    if not (r.get("userId") == uid and r.get("classscheduleid") == sid)]
+            write_collection("classSchedules", meta)
+            for collection in ("students", "subjects", "faculty", "rooms", "fixedsched", "generatedSchedules"):
+                rows = [r for r in load_collection(collection)
+                        if not (r.get("userId") == uid and r.get("classScheduleId") == sid)]
+                write_collection(collection, rows)
+        return jsonify({"ok": True})
 
     @app.get("/api/v1/generated/<sid>/<run_id>/export/<fmt>")
     def export_generated(sid: str, run_id: str, fmt: str):
-        user,err=require_user()
-        if err:return err
-        uid=user["userId"]
-        if not _owned_config(uid,sid):return jsonify({"error":"Class schedule not found."}),404
-        run=next((r for r in get_collection(uid,sid,"generatedSchedules") if r.get("runId")==run_id),None)
-        if not run:return jsonify({"error":"Generated timetable not found."}),404
-        sessions=[]
-        for day,items in run.get("schedule",{}).items():
-            for item in items:sessions.append({"day":day,**item})
-        sessions.sort(key=lambda x:(DAYS.index(x["day"]) if x["day"] in DAYS else 9,x.get("startMinutes",0)))
-        headers=["Day","Start Time","End Time","Subject Code","Subject Name","Faculty","Modality","Room / Channel","Students"]
-        rows=[[x.get("day"),x.get("startTime"),x.get("endTime"),x.get("subjectCode"),x.get("subjectName"),x.get("facultyName"),x.get("modality"),x.get("resourceLabel"),", ".join(x.get("cohorts",[]))] for x in sessions]
-        filename=f"{sid}_{run_id}.{fmt}"
-        if fmt=="csv":
-            stream=io.StringIO(); writer=csv.writer(stream);writer.writerow(headers);writer.writerows(rows)
-            return send_file(io.BytesIO(stream.getvalue().encode("utf-8-sig")),mimetype="text/csv",as_attachment=True,download_name=filename)
-        if fmt=="xlsx":
+        user, err = require_user()
+        if err:
+            return err
+        uid = user["userId"]
+        if not owned_config(uid, sid):
+            return jsonify({"error": "ClassScheduler not found."}), 404
+        run = next((r for r in scoped_records(uid, sid, "generatedSchedules") if r.get("runId") == run_id), None)
+        if not run:
+            return jsonify({"error": "Generated timetable not found."}), 404
+        sessions = []
+        for day, items in run.get("schedule", {}).items():
+            for item in items:
+                sessions.append({"day": day, **item})
+        sessions.sort(key=lambda x: (DAYS.index(x["day"]) if x.get("day") in DAYS else 9, x.get("startMinutes", 0)))
+        headers = ["Day", "Start Time", "End Time", "Subject Code", "Subject Name", "Faculty", "Modality", "Room / Channel", "Students"]
+        rows = [[x.get("day"), x.get("startTime"), x.get("endTime"), x.get("subjectCode"), x.get("subjectName"),
+                 x.get("facultyName"), x.get("modality"), x.get("resourceLabel"), ", ".join(x.get("cohorts", []))]
+                for x in sessions]
+        filename = f"{sid}_{run_id}.{fmt}"
+        if fmt == "csv":
+            stream = io.StringIO()
+            writer = csv.writer(stream)
+            writer.writerow(headers)
+            writer.writerows(rows)
+            return send_file(io.BytesIO(stream.getvalue().encode("utf-8-sig")), mimetype="text/csv",
+                             as_attachment=True, download_name=filename)
+        if fmt == "xlsx":
             from openpyxl import Workbook
-            from openpyxl.styles import Font, PatternFill, Alignment
-            wb=Workbook(); ws=wb.active;ws.title="Timetable";ws.append(headers)
-            for row in rows:ws.append(row)
-            for cell in ws[1]:cell.font=Font(bold=True,color="FFFFFF");cell.fill=PatternFill("solid",fgColor="24364B")
+            from openpyxl.styles import Alignment, Font, PatternFill
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Timetable"
+            ws.append(headers)
+            for row in rows:
+                ws.append(row)
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="24364B")
+                cell.alignment = Alignment(horizontal="center")
             for col in ws.columns:
-                ws.column_dimensions[col[0].column_letter].width=min(42,max(14,max(len(str(c.value or "")) for c in col)+2))
-            out=io.BytesIO();wb.save(out);out.seek(0)
-            return send_file(out,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,download_name=filename)
-        if fmt=="pdf":
+                ws.column_dimensions[col[0].column_letter].width = min(42, max(14, max(len(str(c.value or "")) for c in col) + 2))
+            out = io.BytesIO()
+            wb.save(out)
+            out.seek(0)
+            return send_file(out, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             as_attachment=True, download_name=filename)
+        if fmt == "pdf":
             from reportlab.lib import colors
-            from reportlab.lib.pagesizes import landscape, A4
-            from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-            from reportlab.lib.styles import getSampleStyleSheet
-            out=io.BytesIO();doc=SimpleDocTemplate(out,pagesize=landscape(A4),rightMargin=22,leftMargin=22,topMargin=24,bottomMargin=24)
-            styles=getSampleStyleSheet(); story=[Paragraph(f"Class Timetable — {sid}",styles["Title"]),Paragraph(f"Generated: {run.get('generatedAt','')}",styles["Normal"]),Spacer(1,12)]
-            table=Table([headers]+rows,repeatRows=1)
-            table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#24364B")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("FONTSIZE",(0,0),(-1,-1),7),("GRID",(0,0),(-1,-1),0.35,colors.grey),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F2F5F8")])]))
-            story.append(table);doc.build(story);out.seek(0)
-            return send_file(out,mimetype="application/pdf",as_attachment=True,download_name=filename)
-        return jsonify({"error":"Format must be pdf, xlsx, or csv."}),400
+            from reportlab.lib.pagesizes import A4, landscape
+            from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+            from reportlab.lib.enums import TA_LEFT
+            from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, LongTable, TableStyle
+            out = io.BytesIO()
+            doc = SimpleDocTemplate(out, pagesize=landscape(A4), rightMargin=18, leftMargin=18, topMargin=22, bottomMargin=22,
+                                    title=f"Class Timetable — {sid}", allowSplitting=1)
+            styles = getSampleStyleSheet()
+            cell = ParagraphStyle("TableCell", parent=styles["BodyText"], fontName="Helvetica", fontSize=6.5, leading=8,
+                                  alignment=TA_LEFT, wordWrap="CJK", spaceAfter=0, spaceBefore=0)
+            header = ParagraphStyle("TableHeader", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
+            story = [Paragraph(f"Class Timetable — {sid}", styles["Title"]),
+                     Paragraph(f"Generated: {run.get('generatedAt', '')}", styles["Normal"]), Spacer(1, 10)]
+            wrapped = [[Paragraph(str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), header if row_index == 0 else cell)
+                        for value in row] for row_index, row in enumerate([headers] + rows)]
+            available_width = landscape(A4)[0] - doc.leftMargin - doc.rightMargin
+            col_widths = [38, 48, 48, 48, 88, 70, 42, 65, available_width - 447]
+            # Adjust the final column to absorb any page-width difference.
+            col_widths[-1] = max(90, available_width - sum(col_widths[:-1]))
+            table = LongTable(wrapped, colWidths=col_widths, repeatRows=1, splitByRow=1, hAlign="LEFT")
+            table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#24364B")),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#B8C2CC")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F2F5F8")]),
+            ]))
+            story.append(table)
+            doc.build(story)
+            out.seek(0)
+            return send_file(out, mimetype="application/pdf", as_attachment=True, download_name=filename)
+        return jsonify({"error": "Format must be pdf, xlsx, or csv."}), 400
 
     return app
 
 
+def _period_fields_for_response(sid: str) -> dict[str, str]:
+    year, semester = _period_from_id(sid)
+    return {"academicYear": year, "semester": semester}
+
+
+app = create_app()
+
 if __name__ == "__main__":
-    create_app().run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")), debug=True)

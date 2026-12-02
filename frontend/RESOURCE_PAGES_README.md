@@ -1,24 +1,13 @@
-# Scheduler Presets – Resource Management
+# Scheduler Data resource pages
 
-The Scheduler Presets section contains the system's reusable master records:
-- Subjects
-- Students
-- Faculty
-- Rooms
+The resource pages are connected to the Flask API and the centralized JSON files in `backend/data/`. Every resource is scoped to the selected ClassScheduler.
 
-These records are intended to be maintained independently of a specific academic year or semester. The Schedule Generator will later collect period-specific inputs (such as offerings, sections, faculty assignments/availability, room availability, fixed events, and constraints) and reference these master records.
+- **Students:** full name only.
+- **Subjects:** subject code and subject name only. Weekly hours, preferred sessions, student cohorts, and faculty assignment are configured later in Generate Schedule and saved on the same subject record.
+- **Faculty:** faculty ID and full name. Availability is configured later in Generate Schedule and saved inside that faculty record.
+- **Rooms:** room ID, room number, capacity, and room type.
 
-## Subject fields
-- Subject ID: generated automatically (SUB-001, SUB-002, ...)
-- Subject Code: entered by the user
-- Subject Name
-- Major / Course: General, BSIT, BSCS, BSIS, or Other
-- Hours per Week: total weekly subject hours
-
-All four resource pages currently use browser localStorage for this frontend prototype. They are not yet connected to Flask or a database. Data is stored separately by resource type in the browser.
-
-## Run
-Open a terminal in this `frontend` folder and run:
+Run the frontend with:
 
 ```bash
 npm install

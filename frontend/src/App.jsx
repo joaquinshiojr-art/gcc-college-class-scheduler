@@ -4,7 +4,7 @@ import Dashboard from './pages/Dashboard/Dashboard';
 import { api, clearToken, getToken } from './api';
 
 function App() {
-  const [page, setPage] = useState('login');
+  const [page, setPage] = useState(() => (getToken() ? 'dashboard' : 'login'));
   const [user, setUser] = useState(() => {
     try { return getToken() ? JSON.parse(localStorage.getItem('gcc-auth-user') || 'null') : null; } catch { return null; }
   });

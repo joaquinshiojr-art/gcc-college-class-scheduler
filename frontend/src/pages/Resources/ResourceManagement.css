@@ -55,3 +55,19 @@
 @media(max-width:420px) { .resource-form-grid { grid-template-columns:1fr; } .resource-summary-grid { grid-template-columns:1fr 1fr; } }
 
 .resource-readonly-input { background: #f1f4f8 !important; color: #64748b !important; cursor: not-allowed; }
+
+
+/* Scheduler Data and canonical resource forms */
+.scheduler-create-panel { padding: 0 14px 15px; }
+.scheduler-period-form { display:grid; grid-template-columns:minmax(180px,1fr) minmax(180px,1fr) auto; gap:12px; align-items:end; padding-top:2px; }
+.scheduler-period-form input, .scheduler-period-form select { width:100%; height:35px; padding:0 10px; border:1px solid #e2e8f0; border-radius:5px; background:#fff; color:#26344b; font-size:10px; }
+.scheduler-period-form .resource-primary-button { min-height:35px; }
+.resource-schedule-selector { display:flex; flex-wrap:wrap; align-items:end; gap:20px; padding:14px; }
+.resource-schedule-selector > .resource-field { width:min(100%,430px); }
+.resource-schedule-context { display:flex; flex-direction:column; gap:4px; padding-bottom:1px; color:#334155; font-size:10px; }
+.resource-schedule-context span { color:#64748b; font-size:9px; }
+.resource-empty-note { margin:0; color:#64748b; font-size:9px; }
+.resource-empty-note button { margin-left:4px; border:0; background:transparent; color:#285ee8; font-size:9px; cursor:pointer; }
+.resource-success-message { margin:0; color:#15803d; font-size:9px; }
+.resource-primary-button:disabled { opacity:.55; cursor:not-allowed; }
+@media(max-width:650px) { .scheduler-period-form { grid-template-columns:1fr; } .scheduler-period-form .resource-primary-button { justify-self:start; } .resource-schedule-selector > .resource-field { width:100%; } }

@@ -29,11 +29,11 @@ import { api } from '../../api';
 import './Dashboard.css';
 
 function Dashboard({ onLogout, page = 'dashboard', onNavigate, user }) {
-  const [presetsOpen, setPresetsOpen] = useState(['students', 'faculty', 'rooms', 'subjects'].includes(page));
+  const [presetsOpen, setPresetsOpen] = useState(['schedulerData', 'students', 'faculty', 'rooms', 'subjects'].includes(page));
   const [summary, setSummary] = useState({});
-  useEffect(() => { (async () => { try { const schedules = await api('/schedules'); const list = schedules.classSchedules || []; const active = localStorage.getItem('gcc-active-class-schedule') || list[0]?.classScheduleId; const entries = active ? await Promise.all(['students','faculty','rooms','subjects'].map(async k => [k, (await api(`/master/${k}?classScheduleId=${encodeURIComponent(active)}`))[k]?.length || 0])) : ['students','faculty','rooms','subjects'].map(k => [k, 0]); const generated = await api('/generated'); setSummary({ ...Object.fromEntries(entries), saved: list.length, generated: generated.generatedSchedules?.length || 0 }); } catch {} })(); }, []);
+  useEffect(() => { (async () => { try { const schedules = await api('/schedules'); const list = schedules.classSchedules || []; const active = localStorage.getItem('gcc-active-class-schedule') || list[0]?.classScheduleId; const entries = active ? await Promise.all(['students','faculty','rooms','subjects'].map(async k => [k, (await api(`/scheduler-data/${k}?classScheduleId=${encodeURIComponent(active)}`))[k]?.length || 0])) : ['students','faculty','rooms','subjects'].map(k => [k, 0]); const generated = await api('/generated'); setSummary({ ...Object.fromEntries(entries), saved: list.length, generated: generated.generatedSchedules?.length || 0 }); } catch {} })(); }, []);
   const stats = [{ title: 'Total Rooms', value: summary.rooms ?? '—', icon: DoorOpen }, { title: 'Total Faculty', value: summary.faculty ?? '—', icon: Users }, { title: 'Total Subjects', value: summary.subjects ?? '—', icon: BookOpen }, { title: 'Total Students', value: summary.students ?? '—', icon: GraduationCap }, { title: 'Saved Configurations', value: summary.saved ?? '—', icon: CalendarDays }, { title: 'Generated Timetables', value: summary.generated ?? '—', icon: Activity }];
-  const pageTitles = { dashboard: 'Dashboard', classSchedules: 'ClassSchedulers', generate: 'Generate Schedule', students: 'Build Students', faculty: 'Build Faculty', rooms: 'Build Rooms', subjects: 'Build Subjects', load: 'Load Schedule', delete: 'Delete Schedule', export: 'Export', settings: 'Settings' };
+  const pageTitles = { dashboard: 'Dashboard', schedulerData: 'Scheduler Data', classSchedules: 'Scheduler Data', generate: 'Generate Schedule', students: 'Build Students', faculty: 'Build Faculty', rooms: 'Build Rooms', subjects: 'Build Subjects', load: 'View Schedule', delete: 'Delete Schedule', export: 'Export', settings: 'Settings' };
   const currentTitle = pageTitles[page] || 'Dashboard';
   return (
     <div className="dashboard-page">
@@ -62,11 +62,6 @@ function Dashboard({ onLogout, page = 'dashboard', onNavigate, user }) {
             Dashboard
           </button>
 
-          <button className={`nav-item ${page === 'classSchedules' ? 'active' : ''}`} onClick={() => onNavigate?.('classSchedules')}>
-            <CalendarDays className="nav-icon" />
-            ClassSchedulers
-          </button>
-
           <button className={`nav-item ${page === 'generate' ? 'active' : ''}`} onClick={() => onNavigate?.('generate')}>
             <CalendarPlus className="nav-icon" />
             Generate Schedule
@@ -74,10 +69,10 @@ function Dashboard({ onLogout, page = 'dashboard', onNavigate, user }) {
 
           <button className={`nav-item ${page === 'load' ? 'active' : ''}`} onClick={() => onNavigate?.('load')}>
             <FolderOpen className="nav-icon" />
-            Load Schedule
+            View Schedule
           </button>
 
-          <button className={`nav-item ${['students', 'faculty', 'rooms', 'subjects'].includes(page) ? 'active' : ''}`} onClick={() => setPresetsOpen((open) => !open)} aria-expanded={presetsOpen}>
+          <button className={`nav-item ${['schedulerData', 'students', 'faculty', 'rooms', 'subjects'].includes(page) ? 'active' : ''}`} onClick={() => { setPresetsOpen(true); onNavigate?.('schedulerData'); }} aria-expanded={presetsOpen}>
             <ClipboardList className="nav-icon" />
             <span>Scheduler Data</span>
             {presetsOpen ? <ChevronDown className="nav-chevron" /> : <ChevronRight className="nav-chevron" />}
@@ -249,14 +244,14 @@ function Dashboard({ onLogout, page = 'dashboard', onNavigate, user }) {
 
               <div className="quick-actions">
 
-                <button className="primary-action" onClick={() => onNavigate?.('classSchedules')}>
+                <button className="primary-action" onClick={() => onNavigate?.('schedulerData')}>
                   <CalendarPlus />
-                  Manage ClassSchedulers
+                  Manage Scheduler Data
                 </button>
 
                 <button className="secondary-action" onClick={() => onNavigate?.('load')}>
                   <FolderOpen />
-                  Load Schedule
+                  View Schedule
                 </button>
 
               </div>
@@ -270,7 +265,7 @@ function Dashboard({ onLogout, page = 'dashboard', onNavigate, user }) {
 
           </section>
 
-        </main> : page === 'classSchedules' ? <ClassSchedulers onNavigate={onNavigate} /> : page === 'generate' ? <GenerateSchedule onNavigate={onNavigate} /> : page === 'load' ? <LoadSchedule /> : page === 'delete' ? <DeleteSchedule /> : page === 'export' ? <ExportSchedule /> : page === 'settings' ? <SettingsPage /> : <ResourceManagement key={page} type={page} />}
+        </main> : (page === 'classSchedules' || page === 'schedulerData') ? <ClassSchedulers onNavigate={onNavigate} /> : page === 'generate' ? <GenerateSchedule onNavigate={onNavigate} /> : page === 'load' ? <LoadSchedule /> : page === 'delete' ? <DeleteSchedule /> : page === 'export' ? <ExportSchedule /> : page === 'settings' ? <SettingsPage /> : <ResourceManagement key={page} type={page} onNavigate={onNavigate} />}
 
       </div>
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -82,7 +81,7 @@ class FacultyRecord(BaseModel):
 
 class FacultyFile(BaseModel):
     model_config = ConfigDict(extra="allow")
-    faculties: List[FacultyRecord] = Field(default_factory=list)
+    faculty: List[FacultyRecord] = Field(default_factory=list)
 
 
 class FixedScheduleRecord(BaseModel):
@@ -254,19 +253,6 @@ def _clamp_to_bounds(win: Tuple[int, int], bounds: Tuple[int, int]) -> Tuple[int
     return (s, e)
 
 
-def _read_json(path: Path, label: str) -> Dict[str, Any]:
-    if not path.exists() or not path.is_file():
-        raise ScheduleAPIError(f"Missing required data file: {label}", status_code=404, details={"file": str(path)})
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except json.JSONDecodeError as exc:
-        raise ScheduleAPIError(f"Malformed JSON in {label}: {exc}", status_code=422, details={"file": str(path)})
-    if not isinstance(data, dict):
-        raise ScheduleAPIError(f"Expected top-level JSON object in {label}", status_code=422, details={"file": str(path)})
-    return data
-
-
 def _matches_scope(rec_user_id: str, rec_sched_id: str, user_id: str, class_schedule_id: str) -> bool:
     return rec_user_id.strip() == user_id and rec_sched_id.strip() == class_schedule_id
 
@@ -277,8 +263,16 @@ def _record_user_id(record: Any) -> str:
     return top_level or nested
 
 
-def load_and_scope_data(data_dir: Path, user_id: str, class_schedule_id: str) -> ScopedScheduleData:
-    """Load, validate, and scope schedule data to (user_id, class_schedule_id)."""
+def load_and_scope_records(
+    raw_meta: Dict[str, Any], raw_fac: Dict[str, Any], raw_rooms: Dict[str, Any],
+    raw_fixed: Dict[str, Any], raw_subj: Dict[str, Any], user_id: str,
+    class_schedule_id: str,
+) -> ScopedScheduleData:
+    """Validate in-memory engine records and scope them to one user and ClassScheduler.
+
+    The Flask application passes records directly from its eight centralized JSON
+    database files; it does not create a second set of persistent engine JSON files.
+    """
     if not isinstance(user_id, str) or not user_id.strip():
         raise ScheduleAPIError("Missing or invalid 'userId'.", status_code=400)
     if not isinstance(class_schedule_id, str) or not class_schedule_id.strip():
@@ -286,12 +280,6 @@ def load_and_scope_data(data_dir: Path, user_id: str, class_schedule_id: str) ->
 
     uid = user_id.strip()
     sid = class_schedule_id.strip()
-
-    raw_meta = _read_json(data_dir / "classScheduleID.json", "classScheduleID.json")
-    raw_fac = _read_json(data_dir / "facultyAvailability.json", "facultyAvailability.json")
-    raw_rooms = _read_json(data_dir / "roomAvailability.json", "roomAvailability.json")
-    raw_fixed = _read_json(data_dir / "fixedSchedule.json", "fixedSchedule.json")
-    raw_subj = _read_json(data_dir / "subjects.json", "subjects.json")
 
     try:
         meta_file = ClassScheduleFile.model_validate(raw_meta)
@@ -327,7 +315,7 @@ def load_and_scope_data(data_dir: Path, user_id: str, class_schedule_id: str) ->
     if len(subject_codes) != len(set(subject_codes)):
         raise ScheduleAPIError("Subject data contains duplicate subjectCode values for this schedule.", status_code=422)
     scoped_faculties = [
-        f for f in fac_file.faculties
+        f for f in fac_file.faculty
         if f.facultyId.strip()
         and _matches_scope(_record_user_id(f), f.classScheduleId.strip(), uid, sid)
     ]

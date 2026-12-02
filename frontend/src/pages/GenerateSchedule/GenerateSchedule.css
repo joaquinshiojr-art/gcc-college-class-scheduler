@@ -30,3 +30,61 @@
 .faculty-availability-row>button{display:grid;place-items:center;width:27px;height:27px;border:0;border-radius:5px;background:transparent;color:#94a3b8;cursor:pointer}
 .faculty-availability-row>button:hover{background:#fff1f2;color:#dc2626}
 @media(max-width:700px){.availability-fields-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.availability-form-footer{align-items:flex-start;flex-direction:column}.availability-form-footer .resource-primary-button{width:100%}}
+
+
+/* Canonical engine-data configuration */
+.scheduler-select-row { display:flex; align-items:end; flex-wrap:wrap; gap:18px; padding:14px; }
+.scheduler-select-row label { display:flex; flex-direction:column; gap:6px; min-width:min(100%,340px); color:#475569; font-size:9px; font-weight:600; }
+.scheduler-select-row select { height:35px; padding:0 10px; border:1px solid #e2e8f0; border-radius:5px; background:#fff; color:#26344b; font-size:10px; }
+.scheduler-active-meta { display:flex; flex-direction:column; gap:4px; padding-bottom:1px; color:#334155; font-size:10px; }
+.scheduler-active-meta span { color:#64748b; font-size:9px; }
+.subject-config-select, .availability-faculty-select { max-width:560px; }
+.subject-config-select select, .availability-faculty-select select { width:100%; height:36px; padding:0 10px; border:1px solid #e2e8f0; border-radius:5px; background:#fff; color:#26344b; font-size:10px; }
+.subject-config-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:10px; }
+.subject-config-grid .generator-field { margin-top:12px; }
+.subject-config-grid .generator-field span, .availability-fields-grid .generator-field span { color:#334155; font-size:9px; font-weight:600; }
+.subject-config-grid input, .subject-config-grid select { width:100%; height:35px; padding:0 10px; border:1px solid #e2e8f0; border-radius:5px; background:#fff; color:#26344b; font-size:10px; }
+.subject-faculty-field { grid-column:span 1; }
+.subject-student-section { margin-top:22px; }
+.subject-student-list { max-height:300px; padding:5px; border:1px solid #edf0f5; border-radius:7px; }
+.availability-faculty-select { margin-bottom:12px; }
+.availability-fields-grid .generator-field { margin-top:0; }
+.availability-fields-grid input, .availability-fields-grid select { width:100%; height:35px; padding:0 10px; border:1px solid #e2e8f0; border-radius:5px; background:#fff; color:#26344b; font-size:10px; }
+.availability-entry-form .subject-config-grid { max-width:900px; }
+.review-summary-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; padding:13px 14px; }
+.review-summary-grid > div { display:flex; flex-direction:column; gap:5px; padding:10px; border:1px solid #e8edf5; border-radius:7px; background:#fbfcff; }
+.review-summary-grid small { color:#8491a6; font-size:8px; }
+.review-summary-grid strong { color:#26344b; font-size:16px; }
+.saved-class-list > h4 { margin:15px 14px 5px; color:#475569; font-size:9px; text-transform:uppercase; letter-spacing:.05em; }
+.generator-validation-message { margin:12px 14px; padding:10px 12px; border:1px solid #f3d7ad; border-radius:6px; background:#fffaf2; color:#92400e; font-size:9px; }
+.generator-validation-message ul { margin:7px 0 0; padding-left:18px; }
+.generator-validation-message li { margin:3px 0; }
+.faculty-availability-row > button:disabled { opacity:.5; cursor:not-allowed; }
+@media(max-width:850px) { .subject-config-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .review-summary-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media(max-width:560px) { .subject-config-grid, .availability-fields-grid { grid-template-columns:1fr 1fr; } .subject-config-grid .subject-faculty-field { grid-column:span 2; } .review-summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .scheduler-select-row { align-items:stretch; flex-direction:column; } .scheduler-select-row label { min-width:0; width:100%; } }
+
+/* Compact, expandable review sections and a visible generate action. */
+.review-top-heading { align-items: center; gap: 16px; }
+.review-top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.review-top-actions .resource-primary-button { white-space: nowrap; }
+.review-accordion-list { display: grid; gap: 10px; margin-top: 18px; }
+.review-accordion-list details { border: 1px solid var(--border-color, #dfe5ec); border-radius: 12px; background: var(--surface, #fff); overflow: hidden; }
+.review-accordion-list summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px 17px; cursor: pointer; font-weight: 650; list-style: none; }
+.review-accordion-list summary::-webkit-details-marker { display: none; }
+.review-accordion-list summary::after { content: '+'; font-size: 19px; line-height: 1; color: var(--text-muted, #64748b); }
+.review-accordion-list details[open] summary::after { content: '−'; }
+.review-accordion-list summary span { margin-left: auto; color: var(--text-muted, #64748b); font-size: 12px; font-weight: 500; }
+.review-accordion-list details > .saved-class-row { margin: 0 12px; border-top: 1px solid var(--border-color, #edf0f4); }
+.review-accordion-list details > .saved-classes-empty { margin: 12px; }
+.review-generate-footer { position: sticky; bottom: 0; z-index: 2; padding: 12px 0 2px; background: var(--surface, #fff); }
+@media (max-width: 700px) { .review-top-heading { align-items: flex-start; flex-direction: column; } .review-top-actions { width: 100%; justify-content: space-between; } }
+
+/* Review sections use explicit React state so their contents expand inline reliably. */
+.review-accordion { border: 1px solid var(--border-color, #dfe5ec); border-radius: 12px; background: var(--surface, #fff); overflow: hidden; }
+.review-accordion-trigger { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 14px 17px; border: 0; background: transparent; color: inherit; text-align: left; font: inherit; font-weight: 650; cursor: pointer; }
+.review-accordion-trigger:hover { background: var(--surface-hover, #f8fafc); }
+.review-accordion-trigger:focus-visible { outline: 2px solid #3567ef; outline-offset: -2px; }
+.review-accordion-count { margin-left: auto; color: var(--text-muted, #64748b); font-size: 12px; font-weight: 500; }
+.review-accordion-indicator { width: 22px; text-align: center; color: var(--text-muted, #64748b); font-size: 20px; line-height: 1; }
+.review-accordion-content { padding: 0 12px 8px; border-top: 1px solid var(--border-color, #edf0f4); }
+.review-accordion-content .saved-class-row { margin: 0; }
