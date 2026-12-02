@@ -1,0 +1,40 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Vite
+node_modules/
+dist/
+dist-ssr/
+*.local
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Local application data: Render Persistent Disk is the production source of truth.
+# Flask initializes the eight required empty JSON files when they are missing.
+backend/data/*.json
+backend/data/*.tmp
+backend/outputs/
+backend/legacy_import/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

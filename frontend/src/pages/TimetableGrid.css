@@ -1,0 +1,12 @@
+.timetable-scroll { width:100%; overflow-x:auto; border:1px solid #e4e9ef; border-radius:10px; background:#fff; }
+.timetable-grid { display:grid; grid-template-columns:62px repeat(6,minmax(155px,1fr)); min-width:1000px; position:relative; }
+.timetable-time-head,.timetable-day-head { min-height:42px; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; color:#475467; background:#f7f9fb; border-bottom:1px solid #e4e9ef; border-right:1px solid #e4e9ef; }
+.timetable-time-axis { position:relative; height:840px; }
+.timetable-time-label { height:30px; box-sizing:border-box; border-bottom:1px solid #eef1f4; padding:3px 6px 0 0; text-align:right; color:#7b8491; font-size:10px; }
+.timetable-day-column { height:840px; position:relative; border-right:1px solid #e4e9ef; background:repeating-linear-gradient(to bottom,transparent 0,transparent 29px,#e9edf2 29px,#e9edf2 30px); }
+.timetable-slot { height:30px; border-bottom:1px solid #f0f2f5; box-sizing:border-box; }
+.timetable-event { position:absolute; z-index:2; overflow:hidden; box-sizing:border-box; border:1px solid #9cb9d8; border-left:3px solid #3978b8; border-radius:5px; padding:4px 5px; background:#eaf3fc; color:#183b5d; display:flex; flex-direction:column; gap:2px; font-size:10px; line-height:1.2; }
+.timetable-event strong { font-size:11px; }
+.timetable-event span,.timetable-event small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.timetable-event.online { background:#eef7f1; border-color:#a5cdb1; border-left-color:#368451; color:#245337; }
+.timetable-event.fixed { background:#fff3e8; border-color:#e8bd91; border-left-color:#c4772f; color:#754419; }
