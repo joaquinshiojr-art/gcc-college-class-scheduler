@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from flask import Flask, jsonify, request, send_file
+from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from loader import ScheduleAPIError, load_and_scope_records, parse_time_range
@@ -315,6 +316,22 @@ def _add_scope(record: dict[str, Any], uid: str, sid: str) -> dict[str, Any]:
 
 def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
+
+    allowed_origins = [
+        origin.strip()
+        for origin in os.environ.get(
+            "ALLOWED_ORIGINS",
+            "https://gcc-college-class-scheduler.vercel.app"
+        ).split(",")
+        if origin.strip()
+    ]
+
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": allowed_origins}},
+        allow_headers=["Content-Type", "Authorization"],
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    )
     base = Path(os.environ.get("SCHEDULER_BASE_DIR", Path(__file__).resolve().parent))
     app.config.update({
         "DATA_DIR": Path(os.environ.get("SCHEDULER_DATA_DIR", base / "data")),
